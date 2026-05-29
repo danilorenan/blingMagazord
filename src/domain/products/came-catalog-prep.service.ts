@@ -5802,8 +5802,7 @@ export class CameCatalogPrepService {
           ? ['CAME_CANDIDATE_PARENT_AND_DERIVATIVE_CODES_MUST_DIFFER']
           : []),
         ...(blingProductId !== CAME_PILOT_BLING_PRODUCT_ID &&
-        (parentCode === CAME_PILOT_PARENT_PRODUCT_CODE ||
-          derivativeCode === CAME_PILOT_DERIVATIVE_PRODUCT_CODE)
+        derivativeCode === CAME_PILOT_DERIVATIVE_PRODUCT_CODE
           ? ['CAME_CANDIDATE_CANNOT_REUSE_PILOT_CODES']
           : []),
         ...(!input.confirmedBrandId ? ['CAME_CANDIDATE_BRAND_ID_REQUIRED'] : []),

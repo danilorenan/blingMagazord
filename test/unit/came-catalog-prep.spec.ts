@@ -3790,12 +3790,25 @@ describe('CameCatalogPrepService', () => {
 
     const result = await service.validateCameCandidateMapping('999999999', {
       ...candidateMappingInput(),
-      confirmedParentProductCode: 'vgatinho-fluflu',
       confirmedDerivativeProductCode: 'vgatinho-fluflu-04',
       confirmationPhrase: 'I_UNDERSTAND_THIS_ONLY_VALIDATES_CAME_MAPPING',
     });
 
     expect(result.blockers).toContain('CAME_CANDIDATE_CANNOT_REUSE_PILOT_CODES');
+    expect(result.providerWritesPerformed).toBe(false);
+  });
+
+  it('allows a new candidate mapping to reuse the shared parent code with a new derivative code', async () => {
+    const service = makeService();
+
+    const result = await service.validateCameCandidateMapping('999999999', {
+      ...candidateMappingInput(),
+      confirmedParentProductCode: 'vgatinho-fluflu',
+      confirmedDerivativeProductCode: 'vgatinho-fluflu-03',
+      confirmationPhrase: 'I_UNDERSTAND_THIS_ONLY_VALIDATES_CAME_MAPPING',
+    });
+
+    expect(result.blockers).not.toContain('CAME_CANDIDATE_CANNOT_REUSE_PILOT_CODES');
     expect(result.providerWritesPerformed).toBe(false);
   });
 
