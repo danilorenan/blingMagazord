@@ -136,6 +136,23 @@ describe('validateEnv', () => {
     expect(parsed.CAME_STOCK_MOVEMENT_ALLOWED_ORIGIN_MOVEMENTS).toBe('1');
   });
 
+  it('accepts CAME image readiness env values', () => {
+    const parsed = validateEnv({
+      ...validEnv,
+      CAME_IMAGE_REAL_ENABLED: 'false',
+      CAME_IMAGE_ALLOWED_DERIVATIVE_CODES: 'vgatinho-fluflu-04',
+      CAME_IMAGE_ALLOWED_PARENT_CODES: 'vgatinho-fluflu',
+      CAME_IMAGE_MAX_IMAGES: '1',
+      CAME_IMAGE_VALIDATE_HEAD_ENABLED: 'false',
+    });
+
+    expect(parsed.CAME_IMAGE_REAL_ENABLED).toBe(false);
+    expect(parsed.CAME_IMAGE_ALLOWED_DERIVATIVE_CODES).toBe('vgatinho-fluflu-04');
+    expect(parsed.CAME_IMAGE_ALLOWED_PARENT_CODES).toBe('vgatinho-fluflu');
+    expect(parsed.CAME_IMAGE_MAX_IMAGES).toBe(1);
+    expect(parsed.CAME_IMAGE_VALIDATE_HEAD_ENABLED).toBe(false);
+  });
+
   it('passes CAME price env values through docker compose app service', () => {
     const compose = readFileSync(join(process.cwd(), 'docker-compose.yml'), 'utf8');
 
@@ -160,6 +177,22 @@ describe('validateEnv', () => {
     );
     expect(compose).toContain(
       'CAME_STOCK_MOVEMENT_REAL_ENABLED: ${CAME_STOCK_MOVEMENT_REAL_ENABLED:-false}',
+    );
+  });
+
+  it('passes CAME image env values through docker compose app service', () => {
+    const compose = readFileSync(join(process.cwd(), 'docker-compose.yml'), 'utf8');
+
+    expect(compose).toContain('CAME_IMAGE_REAL_ENABLED: ${CAME_IMAGE_REAL_ENABLED:-false}');
+    expect(compose).toContain(
+      'CAME_IMAGE_ALLOWED_DERIVATIVE_CODES: ${CAME_IMAGE_ALLOWED_DERIVATIVE_CODES:-}',
+    );
+    expect(compose).toContain(
+      'CAME_IMAGE_ALLOWED_PARENT_CODES: ${CAME_IMAGE_ALLOWED_PARENT_CODES:-}',
+    );
+    expect(compose).toContain('CAME_IMAGE_MAX_IMAGES: ${CAME_IMAGE_MAX_IMAGES:-1}');
+    expect(compose).toContain(
+      'CAME_IMAGE_VALIDATE_HEAD_ENABLED: ${CAME_IMAGE_VALIDATE_HEAD_ENABLED:-false}',
     );
   });
 });

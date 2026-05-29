@@ -91,6 +91,39 @@ export interface MagazordProductDerivativeCreateResult {
   durationMs: number;
 }
 
+export interface MagazordMediaUploadPayload {
+  tipo: number;
+  plataforma: number;
+  tipoMidia: number;
+  midiaFile: string;
+  nomeArquivo: string;
+}
+
+export interface MagazordMediaUploadResult {
+  providerPath: string;
+  statusCode: number;
+  response: unknown;
+  requestId: string;
+  durationMs: number;
+}
+
+export interface MagazordDerivativeMediaRelationResult {
+  providerPath: string;
+  statusCode: number;
+  response: unknown;
+  requestId: string;
+  durationMs: number;
+}
+
+export interface MagazordDerivativeMediaReadResult {
+  found: boolean;
+  providerPath: string;
+  statusCode?: number;
+  response?: unknown;
+  requestId?: string;
+  durationMs?: number;
+}
+
 @Injectable()
 export class MagazordProductsClient {
   constructor(
@@ -300,6 +333,111 @@ export class MagazordProductsClient {
     }
   }
 
+  async uploadMedia(
+    accountId: string,
+    payload: MagazordMediaUploadPayload,
+    options: MagazordProductClientOptions = {},
+  ): Promise<MagazordMediaUploadResult> {
+    const client = await this.httpClientFactory.createForAccount(
+      accountId,
+      options.transport,
+      options.sleep,
+    );
+    const path = '/api/v2/site/midia/upload';
+
+    try {
+      const response = await client.post<unknown>(path, payload, {
+        retryEnabled: options.retryEnabled ?? false,
+        maxRetries: 0,
+      });
+      return {
+        providerPath: path,
+        statusCode: response.status,
+        response: response.data,
+        requestId: response.requestId,
+        durationMs: response.durationMs,
+      };
+    } catch (error) {
+      throw this.toSafeError(error);
+    }
+  }
+
+  async relateDerivativeMedia(
+    accountId: string,
+    parentProductCode: string,
+    derivativeProductCode: string,
+    payload: { midiaId: (number | string)[] },
+    options: MagazordProductClientOptions = {},
+  ): Promise<MagazordDerivativeMediaRelationResult> {
+    const client = await this.httpClientFactory.createForAccount(
+      accountId,
+      options.transport,
+      options.sleep,
+    );
+    const path = `/api/v2/site/produto/${encodeURIComponent(
+      parentProductCode,
+    )}/derivacao/${encodeURIComponent(derivativeProductCode)}/midia`;
+
+    try {
+      const response = await client.post<unknown>(path, payload, {
+        retryEnabled: options.retryEnabled ?? false,
+        maxRetries: 0,
+      });
+      return {
+        providerPath: path,
+        statusCode: response.status,
+        response: response.data,
+        requestId: response.requestId,
+        durationMs: response.durationMs,
+      };
+    } catch (error) {
+      throw this.toSafeError(error);
+    }
+  }
+
+  async listDerivativeMedia(
+    accountId: string,
+    parentProductCode: string,
+    derivativeProductCode: string,
+    options: MagazordProductClientOptions = {},
+  ): Promise<MagazordDerivativeMediaReadResult> {
+    const client = await this.httpClientFactory.createForAccount(
+      accountId,
+      options.transport,
+      options.sleep,
+    );
+    const path = `/api/v2/site/produto/${encodeURIComponent(
+      parentProductCode,
+    )}/derivacao/${encodeURIComponent(derivativeProductCode)}/midia`;
+
+    try {
+      const response = await client.get<unknown>(path, {
+        retryEnabled: false,
+        maxRetries: 0,
+        query: { limit: 20 },
+      });
+      return {
+        found: hasProviderData(response.data),
+        providerPath: path,
+        statusCode: response.status,
+        response: response.data,
+        requestId: response.requestId,
+        durationMs: response.durationMs,
+      };
+    } catch (error) {
+      if (error instanceof ExternalHttpError && error.status === 404) {
+        return {
+          found: false,
+          providerPath: path,
+          statusCode: 404,
+          requestId: error.requestId,
+          durationMs: error.durationMs,
+        };
+      }
+      throw this.toSafeError(error);
+    }
+  }
+
   async updateSimpleProduct(
     accountId: string,
     magazordProductId: string,
@@ -423,4 +561,21 @@ function extractPathFromUrl(url: string): string {
   } catch {
     return url;
   }
+}
+
+function hasProviderData(value: unknown): boolean {
+  if (Array.isArray(value)) return value.length > 0;
+  if (!isRecord(value)) return value !== null && value !== undefined;
+  const data = value.data;
+  if (Array.isArray(data)) return data.length > 0;
+  if (isRecord(data)) return Object.keys(data).length > 0;
+  if (data !== null && data !== undefined) return true;
+  const total = value.total ?? value.totalRegistros ?? value.count;
+  if (typeof total === 'number') return total > 0;
+  if (typeof total === 'string') return Number(total) > 0;
+  return false;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }

@@ -8,9 +8,11 @@ export const BlingProductImageRawSchema = z
     id: idSchema,
     url: z.string().optional(),
     link: z.string().optional(),
+    linkMiniatura: z.string().optional(),
     src: z.string().optional(),
     imagem: z.union([z.string(), z.record(z.string(), z.unknown())]).optional(),
     imagemURL: z.string().optional(),
+    imagensURL: z.unknown().optional(),
     nome: z.string().optional(),
     alt: z.string().optional(),
     principal: z.union([z.boolean(), z.string(), z.number()]).optional(),
@@ -46,7 +48,16 @@ function collectImages(value: unknown, output: unknown[], depth: number): void {
   }
   if (!isRecord(value)) return;
 
-  for (const key of ['imagens', 'imagem', 'midia', 'midias', 'fotos', 'anexos']) {
+  for (const key of [
+    'imagens',
+    'imagem',
+    'imagensURL',
+    'internas',
+    'midia',
+    'midias',
+    'fotos',
+    'anexos',
+  ]) {
     if (key in value) collectImages(value[key], output, depth + 1);
   }
 
@@ -58,7 +69,9 @@ function collectImages(value: unknown, output: unknown[], depth: number): void {
 }
 
 function hasImageUrlField(value: Record<string, unknown>): boolean {
-  return ['url', 'link', 'src', 'imagemURL'].some((key) => typeof value[key] === 'string');
+  return ['url', 'link', 'linkMiniatura', 'src', 'imagemURL'].some(
+    (key) => typeof value[key] === 'string',
+  );
 }
 
 function looksLikeUrl(value: string): boolean {

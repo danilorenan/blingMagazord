@@ -23,6 +23,15 @@ const sensitiveQueryKeys = new Set([
   'secret',
   'password',
   'auth',
+  'awsaccesskeyid',
+  'expires',
+  'x-amz-algorithm',
+  'x-amz-credential',
+  'x-amz-date',
+  'x-amz-expires',
+  'x-amz-security-token',
+  'x-amz-signature',
+  'x-amz-signedheaders',
 ]);
 
 export function normalizeImageUrl(value: string): string {

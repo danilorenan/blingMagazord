@@ -104,6 +104,16 @@ const CameStockLegacyResolveSchema = z.object({
   confirmationPhrase: z.string().trim().optional(),
 });
 
+const CameImagePreflightSchema = z.object({
+  confirmedParentProductCode: z.string().trim().min(1).optional(),
+  confirmedDerivativeProductCode: z.string().trim().min(1).optional(),
+  confirmDerivativeProductCode: z.coerce.boolean().optional(),
+  confirmedTargetScope: z.enum(['PARENT', 'DERIVATIVE']).optional(),
+  confirmTargetScope: z.coerce.boolean().optional(),
+  maxImages: z.coerce.number().int().positive().max(5).optional(),
+  confirmationPhrase: z.string().trim().optional(),
+});
+
 const ProductRealControlledSchema = z.object({
   confirmedDerivativeCode: z.string().trim().min(1).optional(),
   confirmDerivativeCode: z.coerce.boolean().optional(),
@@ -355,6 +365,36 @@ export class CameCatalogAdminController {
   @Get('bling-products/:blingProductId/final-pilot-report')
   getFinalPilotReport(@Param('blingProductId') blingProductId: string) {
     return this.cameCatalog.getFinalPilotReport(blingProductId);
+  }
+
+  @Get('bling-products/:blingProductId/image/readiness')
+  getCameImageReadiness(@Param('blingProductId') blingProductId: string) {
+    return this.cameCatalog.getCameImageReadiness(blingProductId);
+  }
+
+  @Get('bling-products/:blingProductId/image/source-diagnostic')
+  getCameImageSourceDiagnostic(@Param('blingProductId') blingProductId: string) {
+    return this.cameCatalog.getCameImageSourceDiagnostic(blingProductId);
+  }
+
+  @Get('bling-products/:blingProductId/image/verification')
+  getCameImageVerification(@Param('blingProductId') blingProductId: string) {
+    return this.cameCatalog.getCameImageVerification(blingProductId);
+  }
+
+  @Post('bling-products/:blingProductId/image/preflight')
+  getCameImagePreflight(@Param('blingProductId') blingProductId: string, @Body() body: unknown) {
+    const parsed = parseInput(CameImagePreflightSchema, body ?? {});
+    return this.cameCatalog.getCameImageReadiness(blingProductId, parsed);
+  }
+
+  @Post('bling-products/:blingProductId/image/execute-real-controlled')
+  executeCameImageRealControlled(
+    @Param('blingProductId') blingProductId: string,
+    @Body() body: unknown,
+  ) {
+    const parsed = parseInput(CameImagePreflightSchema, body ?? {});
+    return this.cameCatalog.executeCameImageRealControlled(blingProductId, parsed);
   }
 
   @Get('bling-products/:blingProductId/price/readiness')

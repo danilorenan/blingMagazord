@@ -202,6 +202,66 @@ const criticalEndpoints = [
       },
     ],
   },
+  {
+    id: 'IMAGE_MEDIA_LIST',
+    method: 'get',
+    openApiPath: '/v2/site/midia',
+    providerPath: '/api/v2/site/midia',
+    implementationRefs: [
+      {
+        file: 'src/domain/products/came-catalog-prep.service.ts',
+        contains: '/api/v2/site/midia',
+      },
+    ],
+  },
+  {
+    id: 'IMAGE_MEDIA_UPLOAD',
+    method: 'post',
+    openApiPath: '/v2/site/midia/upload',
+    providerPath: '/api/v2/site/midia/upload',
+    implementationRefs: [
+      {
+        file: 'src/domain/products/came-catalog-prep.service.ts',
+        contains: '/api/v2/site/midia/upload',
+      },
+    ],
+  },
+  {
+    id: 'IMAGE_DERIVATIVE_MEDIA_LIST',
+    method: 'get',
+    openApiPath: '/v2/site/produto/{codigoProduto}/derivacao/{codigo}/midia',
+    providerPath: '/api/v2/site/produto/{codigoProduto}/derivacao/{codigo}/midia',
+    implementationRefs: [
+      {
+        file: 'src/domain/products/came-catalog-prep.service.ts',
+        contains: '/api/v2/site/produto/{codigoProduto}/derivacao/{codigo}/midia',
+      },
+    ],
+  },
+  {
+    id: 'IMAGE_DERIVATIVE_MEDIA_RELATE',
+    method: 'post',
+    openApiPath: '/v2/site/produto/{codigoProduto}/derivacao/{codigo}/midia',
+    providerPath: '/api/v2/site/produto/{codigoProduto}/derivacao/{codigo}/midia',
+    implementationRefs: [
+      {
+        file: 'src/domain/products/came-catalog-prep.service.ts',
+        contains: '/api/v2/site/produto/{codigoProduto}/derivacao/{codigo}/midia',
+      },
+    ],
+  },
+  {
+    id: 'IMAGE_PARENT_MEDIA_LIST',
+    method: 'get',
+    openApiPath: '/v2/site/produto/{codigoProduto}/midias',
+    providerPath: '/api/v2/site/produto/{codigoProduto}/midias',
+    implementationRefs: [
+      {
+        file: 'src/domain/products/came-catalog-prep.service.ts',
+        contains: '/api/v2/site/produto/{codigoProduto}/midias',
+      },
+    ],
+  },
 ];
 
 const httpMethods = new Set(['get', 'put', 'post', 'delete', 'options', 'head', 'patch', 'trace']);

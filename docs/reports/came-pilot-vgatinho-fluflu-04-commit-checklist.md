@@ -46,6 +46,9 @@ Data local: 2026-05-29.
 - [x] Relatorio markdown nao contem token, Authorization, BasicAuth, senha, cookie ou header real.
 - [x] Endpoints `execute-real-controlled` bloqueiam com flags false e/ou idempotencias concluidas.
 - [x] Docs atualizados com fechamento, runbook e plano de generalizacao futura.
+- [x] Imagem CAME enviada e vinculada uma unica vez.
+- [x] `CAME_IMAGE_REAL_ENABLED=false` confirmado depois da janela real.
+- [x] Idempotencia da imagem `COMPLETED` e SyncLog `SUCCESS`.
 
 ## Comandos para revisao do operador
 

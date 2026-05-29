@@ -154,7 +154,7 @@ function normalizeImageSet(results: CanonicalImageMappingResult[]): CanonicalIma
 }
 
 function extractUrl(raw: Record<string, unknown>): string | undefined {
-  for (const key of ['url', 'link', 'src', 'imagemURL']) {
+  for (const key of ['url', 'link', 'linkMiniatura', 'src', 'imagemURL']) {
     if (typeof raw[key] === 'string') return raw[key];
   }
   if (typeof raw.imagem === 'string') return raw.imagem;

@@ -264,6 +264,30 @@ export class AppConfigService {
     return this.configService.get('magazord.camePriceTableId', { infer: true });
   }
 
+  get cameImageRealEnabled(): boolean {
+    return this.configService.get('magazord.cameImageRealEnabled', { infer: true });
+  }
+
+  get cameImageAllowedDerivativeCodes(): string[] {
+    return splitCsv(
+      this.configService.get('magazord.cameImageAllowedDerivativeCodes', { infer: true }),
+    );
+  }
+
+  get cameImageAllowedParentCodes(): string[] {
+    return splitCsv(
+      this.configService.get('magazord.cameImageAllowedParentCodes', { infer: true }),
+    );
+  }
+
+  get cameImageMaxImages(): number {
+    return this.configService.get('magazord.cameImageMaxImages', { infer: true });
+  }
+
+  get cameImageValidateHeadEnabled(): boolean {
+    return this.configService.get('magazord.cameImageValidateHeadEnabled', { infer: true });
+  }
+
   get cameProductRealEnabled(): boolean {
     return this.configService.get('magazord.cameProductRealEnabled', { infer: true });
   }

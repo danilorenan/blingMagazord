@@ -67,6 +67,24 @@ Este arquivo consolida o fechamento operacional do piloto CAME. Ele nao contem t
 - Warning esperado: `CAME_STOCK_PREVIOUS_UNCERTAIN_ATTEMPT_RESOLVED_AS_LEGACY_CODE`
 - Observacao: nao converter para `COMPLETED`, nao apagar historico e nao repetir a tentativa antiga.
 
+## Imagem
+
+- Produto Derivacao: `vgatinho-fluflu-04`
+- Status: enviada e vinculada
+- Endpoint de upload usado: `POST /api/v2/site/midia/upload`
+- Endpoint de vinculo usado: `POST /api/v2/site/produto/vgatinho-fluflu/derivacao/vgatinho-fluflu-04/midia`
+- Admin requestId da etapa real: `e022008d-140f-492a-b910-a67e2a43ec67`
+- Upload requestId provider: `aec9f454-32ca-488b-933c-195d1768af84`
+- Vinculo requestId provider: `3adb2ed8-f6bc-46e1-b8b8-14977ed81e22`
+- MidiaId: `476351`
+- Nome arquivo: `came-vgatinho-fluflu-04.jpg`
+- Idempotency key: `CAME_IMAGE_UPLOAD_DERIVATIVE:dd9ae29d-c7f2-46c0-b62f-15a98d9bbc66:16654503584:vgatinho-fluflu:vgatinho-fluflu-04:a81feb220a7ada2277fc966d`
+- Idempotency status: `COMPLETED`
+- SyncLog SUCCESS: `1e0f6358-23eb-4bcf-b105-de50495b3fa0`
+- Leitura final: `GET /api/v2/site/produto/vgatinho-fluflu/derivacao/vgatinho-fluflu-04/midia`
+- Resultado final informado: `total=1`, `midia=476351`, `produtoDerivacaoCodigo=vgatinho-fluflu-04`, `principal=true`
+- Observacao: o binario nao foi persistido no repositorio e URLs assinadas do Bling foram sanitizadas nos previews.
+
 ## Flags finais
 
 Todas devem permanecer desligadas:
@@ -76,6 +94,7 @@ CAME_PARENT_PRODUCT_REAL_ENABLED=false
 CAME_PRODUCT_DERIVATIVE_REAL_ENABLED=false
 CAME_PRICE_REAL_ENABLED=false
 CAME_STOCK_MOVEMENT_REAL_ENABLED=false
+CAME_IMAGE_REAL_ENABLED=false
 CAME_PRODUCT_REAL_ENABLED=false
 ```
 

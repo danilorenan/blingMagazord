@@ -91,6 +91,11 @@ export interface AppConfiguration {
     camePriceRealEnabled: boolean;
     camePriceAllowedDerivativeCodes: string;
     camePriceTableId: string;
+    cameImageRealEnabled: boolean;
+    cameImageAllowedDerivativeCodes: string;
+    cameImageAllowedParentCodes: string;
+    cameImageMaxImages: number;
+    cameImageValidateHeadEnabled: boolean;
     cameProductRealEnabled: boolean;
     cameProductAllowedBlingProductIds: string;
     cameProductAllowedDerivativeCodes: string;
@@ -475,6 +480,11 @@ export function configuration(): AppConfiguration {
       camePriceRealEnabled: env.CAME_PRICE_REAL_ENABLED,
       camePriceAllowedDerivativeCodes: env.CAME_PRICE_ALLOWED_DERIVATIVE_CODES,
       camePriceTableId: env.CAME_PRICE_TABLE_ID,
+      cameImageRealEnabled: env.CAME_IMAGE_REAL_ENABLED,
+      cameImageAllowedDerivativeCodes: env.CAME_IMAGE_ALLOWED_DERIVATIVE_CODES,
+      cameImageAllowedParentCodes: env.CAME_IMAGE_ALLOWED_PARENT_CODES,
+      cameImageMaxImages: env.CAME_IMAGE_MAX_IMAGES,
+      cameImageValidateHeadEnabled: env.CAME_IMAGE_VALIDATE_HEAD_ENABLED,
       cameProductRealEnabled: env.CAME_PRODUCT_REAL_ENABLED,
       cameProductAllowedBlingProductIds: env.CAME_PRODUCT_ALLOWED_BLING_PRODUCT_IDS,
       cameProductAllowedDerivativeCodes: env.CAME_PRODUCT_ALLOWED_DERIVATIVE_CODES,

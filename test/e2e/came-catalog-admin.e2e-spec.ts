@@ -594,6 +594,51 @@ describe('CAME catalog admin e2e', () => {
       writesPerformed: false,
       providerWritesPerformed: false,
     }),
+    getCameImageReadiness: jest.fn().mockResolvedValue({
+      readinessType: 'CAME_IMAGE_READINESS',
+      blingProductId: '16654503584',
+      openApiContract: {
+        confirmed: true,
+        mediaUploadProviderPath: '/api/v2/site/midia/upload',
+        derivativeMediaProviderPath:
+          '/api/v2/site/produto/vgatinho-fluflu/derivacao/vgatinho-fluflu-04/midia',
+      },
+      target: { recommendedScope: 'DERIVATIVE', selectedScope: 'DERIVATIVE' },
+      imagePlan: { selectedImages: [], ignoredImages: [] },
+      requestPreview: {
+        upload: { method: 'POST', providerPath: '/api/v2/site/midia/upload' },
+        relation: {
+          method: 'POST',
+          providerPath: '/api/v2/site/produto/vgatinho-fluflu/derivacao/vgatinho-fluflu-04/midia',
+        },
+      },
+      blockers: ['CAME_IMAGE_NO_SOURCE_IMAGES_FOUND'],
+      writesPerformed: false,
+      providerWritesPerformed: false,
+    }),
+    getCameImageSourceDiagnostic: jest.fn().mockResolvedValue({
+      diagnosticType: 'CAME_IMAGE_SOURCE_DIAGNOSTIC',
+      blingProductId: '16654503584',
+      extractedRawImageCount: 1,
+      imageRelatedKeys: ['imagens'],
+      writesPerformed: false,
+      providerWritesPerformed: false,
+    }),
+    getCameImageVerification: jest.fn().mockResolvedValue({
+      verificationType: 'CAME_IMAGE_VERIFICATION',
+      blingProductId: '16654503584',
+      found: true,
+      linked: true,
+      providerPath: '/api/v2/site/produto/vgatinho-fluflu/derivacao/vgatinho-fluflu-04/midia',
+      writesPerformed: false,
+      providerWritesPerformed: false,
+    }),
+    executeCameImageRealControlled: jest.fn().mockResolvedValue({
+      executionBlocked: true,
+      blockers: ['CAME_IMAGE_REAL_DISABLED'],
+      writesPerformed: false,
+      providerWritesPerformed: false,
+    }),
     getCamePriceReadiness: jest.fn().mockResolvedValue({
       blingProductId: '16654503584',
       parentProductCode: 'vgatinho-fluflu',
@@ -1712,6 +1757,97 @@ describe('CAME catalog admin e2e', () => {
       providerWritesPerformed: false,
     });
     expect(cameCatalog.getFinalPilotReport).toHaveBeenCalledWith('16654503584');
+  });
+
+  it('returns CAME image readiness without provider writes', async () => {
+    const response = await request(app.getHttpServer())
+      .get('/admin/came-catalog/bling-products/16654503584/image/readiness')
+      .expect(200);
+
+    expect(response.body.data).toMatchObject({
+      readinessType: 'CAME_IMAGE_READINESS',
+      openApiContract: {
+        confirmed: true,
+        mediaUploadProviderPath: '/api/v2/site/midia/upload',
+      },
+      requestPreview: {
+        upload: { method: 'POST', providerPath: '/api/v2/site/midia/upload' },
+      },
+      writesPerformed: false,
+      providerWritesPerformed: false,
+    });
+    expect(cameCatalog.getCameImageReadiness).toHaveBeenCalledWith('16654503584');
+  });
+
+  it('returns CAME image source diagnostic without provider writes', async () => {
+    const response = await request(app.getHttpServer())
+      .get('/admin/came-catalog/bling-products/16654503584/image/source-diagnostic')
+      .expect(200);
+
+    expect(response.body.data).toMatchObject({
+      diagnosticType: 'CAME_IMAGE_SOURCE_DIAGNOSTIC',
+      extractedRawImageCount: 1,
+      writesPerformed: false,
+      providerWritesPerformed: false,
+    });
+    expect(cameCatalog.getCameImageSourceDiagnostic).toHaveBeenCalledWith('16654503584');
+  });
+
+  it('returns CAME image verification without provider writes', async () => {
+    const response = await request(app.getHttpServer())
+      .get('/admin/came-catalog/bling-products/16654503584/image/verification')
+      .expect(200);
+
+    expect(response.body.data).toMatchObject({
+      verificationType: 'CAME_IMAGE_VERIFICATION',
+      found: true,
+      linked: true,
+      writesPerformed: false,
+      providerWritesPerformed: false,
+    });
+    expect(cameCatalog.getCameImageVerification).toHaveBeenCalledWith('16654503584');
+  });
+
+  it('returns CAME image preflight without provider writes', async () => {
+    const body = {
+      confirmedTargetScope: 'DERIVATIVE',
+      confirmTargetScope: true,
+      confirmedDerivativeProductCode: 'vgatinho-fluflu-04',
+      maxImages: 1,
+    };
+
+    const response = await request(app.getHttpServer())
+      .post('/admin/came-catalog/bling-products/16654503584/image/preflight')
+      .send(body)
+      .expect(201);
+
+    expect(response.body.data).toMatchObject({
+      readinessType: 'CAME_IMAGE_READINESS',
+      writesPerformed: false,
+      providerWritesPerformed: false,
+    });
+    expect(cameCatalog.getCameImageReadiness).toHaveBeenCalledWith('16654503584', body);
+  });
+
+  it('blocks CAME image execute without provider writes when service blocks', async () => {
+    const body = {
+      confirmedDerivativeProductCode: 'vgatinho-fluflu-04',
+      confirmDerivativeProductCode: true,
+      confirmationPhrase: 'I_UNDERSTAND_THIS_UPLOADS_AND_LINKS_REAL_CAME_IMAGE',
+    };
+
+    const response = await request(app.getHttpServer())
+      .post('/admin/came-catalog/bling-products/16654503584/image/execute-real-controlled')
+      .send(body)
+      .expect(201);
+
+    expect(response.body.data).toMatchObject({
+      executionBlocked: true,
+      blockers: ['CAME_IMAGE_REAL_DISABLED'],
+      writesPerformed: false,
+      providerWritesPerformed: false,
+    });
+    expect(cameCatalog.executeCameImageRealControlled).toHaveBeenCalledWith('16654503584', body);
   });
 
   it('returns CAME price readiness without provider writes', async () => {

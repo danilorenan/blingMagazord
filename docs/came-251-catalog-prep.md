@@ -2131,3 +2131,77 @@ Como interpretar diagnosticos de leitura:
 - Uma falha transitoria de leitura em estado ja bloqueado nao autoriza nova escrita nem invalida o piloto.
 
 Esse hardening serve apenas para reduzir ruido operacional depois de execucoes ja fechadas. Ele nao libera repeticao, nao altera idempotencia e nao executa nenhum provider write.
+
+## Imagem CAME: readiness/preflight
+
+Estado atual: Produto Pai `vgatinho-fluflu`, Produto Derivacao `vgatinho-fluflu-04`,
+preco e estoque ja foram criados/verificados. Imagem permanece como etapa separada.
+
+Contrato OpenAPI local encontrado:
+
+- `GET /api/v2/site/midia`: consulta de midias.
+- `POST /api/v2/site/midia/upload`: cadastro/upload de midia. Para imagem, o contrato usa arquivo/base64 ou multipart, nao URL remota simples.
+- `GET|POST|PUT|DELETE /api/v2/site/produto/{codigoProduto}/derivacao/{codigo}/midia`: consulta e relacao de midia com Produto Derivacao.
+- `GET /api/v2/site/produto/{codigoProduto}/midias`: consulta de midias do Produto Pai.
+- `POST /api/v2/site/produto/{codigoProduto}/midiaMultiplo`: relacao multipla de midias com derivacoes.
+
+Endpoints admin seguros:
+
+- `GET /admin/came-catalog/bling-products/16654503584/image/readiness`
+- `POST /admin/came-catalog/bling-products/16654503584/image/preflight`
+
+O readiness/preflight:
+
+- le somente Produto Pai, Produto Derivacao e produto Bling;
+- extrai imagens do Bling;
+- rejeita `file://`, `data:`, URLs invalidas e rede local/privada;
+- sanitiza query strings sensiveis em previews/logs;
+- deduplica por URL canonica sem tokens;
+- seleciona no maximo `CAME_IMAGE_MAX_IMAGES` imagens, default `1`;
+- recomenda target `DERIVATIVE`, pois o contrato documenta relacao especifica para derivacao;
+- monta preview de upload em `/api/v2/site/midia/upload` e relacao em `/api/v2/site/produto/vgatinho-fluflu/derivacao/vgatinho-fluflu-04/midia`;
+- nao baixa binario, nao gera base64 e nao chama POST provider.
+
+Flags/configs seguras:
+
+```env
+CAME_IMAGE_REAL_ENABLED=false
+CAME_IMAGE_ALLOWED_DERIVATIVE_CODES=
+CAME_IMAGE_ALLOWED_PARENT_CODES=
+CAME_IMAGE_MAX_IMAGES=1
+CAME_IMAGE_VALIDATE_HEAD_ENABLED=false
+```
+
+Exemplo futuro, ainda com flag real desligada:
+
+```env
+CAME_IMAGE_ALLOWED_DERIVATIVE_CODES=vgatinho-fluflu-04
+CAME_IMAGE_ALLOWED_PARENT_CODES=vgatinho-fluflu
+CAME_IMAGE_REAL_ENABLED=false
+```
+
+Blockers esperados:
+
+- `CAME_IMAGE_NO_SOURCE_IMAGES_FOUND`: Bling nao trouxe imagens.
+- `CAME_IMAGE_NO_VALID_CANDIDATES`: nenhuma URL passou na validacao.
+- `CAME_IMAGE_URL_INVALID`: URL de origem invalida.
+- `CAME_IMAGE_URL_PRIVATE_NETWORK_BLOCKED`: URL local/privada.
+- `CAME_IMAGE_DERIVATIVE_CODE_NOT_ALLOWED`: derivacao nao esta na allowlist futura.
+- `CAME_IMAGE_TARGET_SCOPE_CONFIRMATION_REQUIRED`: target nao confirmado no preflight.
+
+## Imagem CAME: execucao real-controlada
+
+Fluxo unitario do piloto `vgatinho-fluflu-04`:
+
+1. Manter todas as flags reais false e abrir temporariamente somente `CAME_IMAGE_REAL_ENABLED=true`.
+2. Confirmar `CAME_IMAGE_ALLOWED_DERIVATIVE_CODES=vgatinho-fluflu-04`.
+3. Rodar `image/source-diagnostic` e `image/preflight` com `confirmedDerivativeProductCode=vgatinho-fluflu-04` e `confirmDerivativeProductCode=true`.
+4. Executar uma unica vez `POST /admin/came-catalog/bling-products/16654503584/image/execute-real-controlled` com a frase `I_UNDERSTAND_THIS_UPLOADS_AND_LINKS_REAL_CAME_IMAGE`.
+5. O fluxo faz no maximo dois writes provider: `POST /api/v2/site/midia/upload` e `POST /api/v2/site/produto/vgatinho-fluflu/derivacao/vgatinho-fluflu-04/midia`.
+6. Desligar imediatamente `CAME_IMAGE_REAL_ENABLED=false`.
+7. Verificar somente por leitura em `image/verification`.
+
+A idempotencia da imagem separa as fases de upload e vinculo. Se o upload for aceito e o vinculo falhar ou ficar ambiguo, nao repetir upload automaticamente; usar o `midiaId` gravado na metadata para diagnostico/resume futuro. URLs assinadas do Bling devem aparecer apenas sanitizadas, e o binario da imagem nao deve ser persistido em disco ou commitado.
+
+Nenhuma imagem foi enviada nesta etapa. A janela real futura deve ser propria para imagem,
+com uma flag real por vez, sem preco/estoque/sync em massa juntos.

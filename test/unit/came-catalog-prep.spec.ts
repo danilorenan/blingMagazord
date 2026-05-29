@@ -2556,6 +2556,113 @@ describe('CameCatalogPrepService', () => {
     expect(magazordStocks.moveStock).not.toHaveBeenCalled();
   });
 
+  it('builds CAME image readiness from Bling images without provider writes', async () => {
+    const productWithImages = realLikeCameProduct({
+      imagens: [
+        {
+          id: 'img-1',
+          url: 'https://cdn.example.com/produto/foto.jpg?token=secret-token',
+          principal: true,
+          ordem: 0,
+          largura: 1200,
+          altura: 1600,
+        },
+        {
+          id: 'img-dup',
+          url: 'https://cdn.example.com/produto/foto.jpg?token=another-token',
+          ordem: 1,
+        },
+      ],
+    });
+    const service = makeService({
+      products: {
+        listProducts: jest.fn(),
+        getProductById: jest.fn().mockResolvedValue(productWithImages),
+      },
+      catalogResolver: camePilotCatalogResolver(),
+      config: {
+        cameImageAllowedDerivativeCodes: ['vgatinho-fluflu-04'],
+        cameImageMaxImages: 1,
+      },
+      magazordProducts: cameExistingCatalogProducts(),
+    });
+
+    const result = await service.getCameImageReadiness('16654503584', {
+      confirmedTargetScope: 'DERIVATIVE',
+      confirmTargetScope: true,
+      confirmedDerivativeProductCode: 'vgatinho-fluflu-04',
+    });
+
+    expect(result.openApiContract).toMatchObject({
+      confirmed: true,
+      mediaUploadProviderPath: '/api/v2/site/midia/upload',
+      derivativeMediaProviderPath:
+        '/api/v2/site/produto/vgatinho-fluflu/derivacao/vgatinho-fluflu-04/midia',
+    });
+    expect(result.blockers).toEqual([]);
+    expect(result.imagePlan.selectedImages).toHaveLength(1);
+    expect(JSON.stringify(result)).not.toContain('secret-token');
+    expect(result.requestPreview.upload.providerPath).toBe('/api/v2/site/midia/upload');
+    expect(result.requestPreview.relation.providerPath).toBe(
+      '/api/v2/site/produto/vgatinho-fluflu/derivacao/vgatinho-fluflu-04/midia',
+    );
+    expect(result.payloadPreview).not.toBeNull();
+    expect(result.payloadPreview?.upload.midiaFile).toBe('[BINARY_OR_BASE64_OMITTED_IN_READINESS]');
+    expect(result.idempotencyPreview.key).toContain('CAME_IMAGE_UPLOAD_DERIVATIVE');
+    expect(result.writesPerformed).toBe(false);
+    expect(result.providerWritesPerformed).toBe(false);
+  });
+
+  it('blocks CAME image readiness when Bling has no source images', async () => {
+    const service = makeService({
+      products: {
+        listProducts: jest.fn(),
+        getProductById: jest.fn().mockResolvedValue(realLikeCameProduct()),
+      },
+      catalogResolver: camePilotCatalogResolver(),
+      config: { cameImageAllowedDerivativeCodes: ['vgatinho-fluflu-04'] },
+      magazordProducts: cameExistingCatalogProducts(),
+    });
+
+    const result = await service.getCameImageReadiness('16654503584', {
+      confirmedTargetScope: 'DERIVATIVE',
+      confirmTargetScope: true,
+      confirmedDerivativeProductCode: 'vgatinho-fluflu-04',
+    });
+
+    expect(result.blockers).toContain('CAME_IMAGE_NO_SOURCE_IMAGES_FOUND');
+    expect(result.blockers).toContain('CAME_IMAGE_NO_VALID_CANDIDATES');
+    expect(result.providerWritesPerformed).toBe(false);
+  });
+
+  it('rejects private-network Bling image URLs in CAME image readiness', async () => {
+    const service = makeService({
+      products: {
+        listProducts: jest.fn(),
+        getProductById: jest.fn().mockResolvedValue(
+          realLikeCameProduct({
+            imagens: [{ url: 'http://127.0.0.1/private.jpg', principal: true }],
+          }),
+        ),
+      },
+      catalogResolver: camePilotCatalogResolver(),
+      config: { cameImageAllowedDerivativeCodes: ['vgatinho-fluflu-04'] },
+      magazordProducts: cameExistingCatalogProducts(),
+    });
+
+    const result = await service.getCameImageReadiness('16654503584', {
+      confirmedTargetScope: 'DERIVATIVE',
+      confirmTargetScope: true,
+      confirmedDerivativeProductCode: 'vgatinho-fluflu-04',
+    });
+
+    expect(result.imagePlan.ignoredImages[0].blockers).toContain(
+      'CAME_IMAGE_URL_PRIVATE_NETWORK_BLOCKED',
+    );
+    expect(result.blockers).toContain('CAME_IMAGE_NO_VALID_CANDIDATES');
+    expect(result.providerWritesPerformed).toBe(false);
+  });
+
   it('returns CAME stock uncertain attempt report from local audit without writes', async () => {
     const service = makeService({
       existingIdempotencyKey: {
@@ -3713,6 +3820,11 @@ function makeServiceWithMocks(
       camePriceRealEnabled: boolean;
       camePriceAllowedDerivativeCodes: string[];
       camePriceTableId: string;
+      cameImageRealEnabled: boolean;
+      cameImageAllowedDerivativeCodes: string[];
+      cameImageAllowedParentCodes: string[];
+      cameImageMaxImages: number;
+      cameImageValidateHeadEnabled: boolean;
       cameProductRealEnabled: boolean;
       cameProductAllowedBlingProductIds: string[];
       cameProductAllowedDerivativeCodes: string[];
@@ -3796,6 +3908,11 @@ function makeServiceWithMocks(
     camePriceRealEnabled: false,
     camePriceAllowedDerivativeCodes: [],
     camePriceTableId: '',
+    cameImageRealEnabled: false,
+    cameImageAllowedDerivativeCodes: [],
+    cameImageAllowedParentCodes: [],
+    cameImageMaxImages: 1,
+    cameImageValidateHeadEnabled: false,
     cameProductRealEnabled: false,
     cameProductAllowedBlingProductIds: [],
     cameProductAllowedDerivativeCodes: [],
@@ -4059,7 +4176,7 @@ function rawProduct(id: string) {
   };
 }
 
-function realLikeCameProduct() {
+function realLikeCameProduct(overrides: Record<string, unknown> = {}) {
   return {
     id: '16654503584',
     codigo: 'vestido-gatinho fluflu cinza-04',
@@ -4071,6 +4188,7 @@ function realLikeCameProduct() {
     categoria: { id: '9649575', descricao: 'Vestidos' },
     marca: { id: '', nome: '' },
     estoque: { saldoFisicoTotal: -1 },
+    ...overrides,
   };
 }
 

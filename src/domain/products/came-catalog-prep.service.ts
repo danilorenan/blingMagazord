@@ -11,7 +11,9 @@ import { MagazordProductPricesClient } from '../../integrations/magazord/product
 import { MagazordStockMovementPayloadSchema } from '../../integrations/magazord/products/magazord-stocks.schemas';
 import { BlingProductsReadClient } from '../../integrations/bling/products/bling-products-read.client';
 import { BlingProductRaw } from '../../integrations/bling/products/bling-products.schemas';
+import { extractRawImages } from '../../integrations/bling/products/bling-images.schemas';
 import { BlingProductToCanonicalMapper } from '../../mappers/bling/bling-product-to-canonical.mapper';
+import { BlingImageToCanonicalMapper } from '../../mappers/bling/bling-image-to-canonical.mapper';
 import { CanonicalProductToMagazordSimpleProductMapper } from '../../mappers/magazord/canonical-product-to-magazord-simple-product.mapper';
 import { CatalogResolverService } from '../catalog/catalog-resolver.service';
 import { BrandMappingService } from '../catalog/brand-mapping.service';
@@ -24,6 +26,7 @@ import {
 import { CameStockMovementPrepService } from './came-stock-movement-prep.service';
 import { MagazordDepositDiscoveryService } from './magazord-deposit-discovery.service';
 import { ApplicationError } from '../../common/errors/application-error';
+import { calculateImageSourceHash, sanitizeImageUrlForLogs } from './product-image-normalization';
 
 const CAME_ACCOUNT_SLUG = 'loja-real-oauth';
 const CAME_ACCOUNT_ID = 'dd9ae29d-c7f2-46c0-b62f-15a98d9bbc66';
@@ -65,6 +68,14 @@ const CAME_PRICE_TABLE_ITEM_LIST_PROVIDER_PATH = '/api/v2/site/tabelaPrecoItem';
 const CAME_STOCK_MOVEMENT_CREATE_PROVIDER_PATH = '/api/v1/estoque';
 const CAME_STOCK_LIST_PROVIDER_PATH = '/api/v1/listEstoque';
 const CAME_STOCK_MOVEMENT_LIST_PROVIDER_PATH = '/api/v1/listMovimentacaoEstoque';
+const CAME_IMAGE_MEDIA_LIST_PROVIDER_PATH = '/api/v2/site/midia';
+const CAME_IMAGE_MEDIA_UPLOAD_PROVIDER_PATH = '/api/v2/site/midia/upload';
+const CAME_IMAGE_DERIVATIVE_MEDIA_PROVIDER_PATH =
+  '/api/v2/site/produto/{codigoProduto}/derivacao/{codigo}/midia';
+const CAME_IMAGE_PARENT_MEDIA_PROVIDER_PATH = '/api/v2/site/produto/{codigoProduto}/midias';
+const CAME_IMAGE_UPLOAD_SCOPE = 'CAME_IMAGE_UPLOAD_DERIVATIVE';
+const CAME_IMAGE_CONFIRMATION_PHRASE = 'I_UNDERSTAND_THIS_UPLOADS_AND_LINKS_REAL_CAME_IMAGE';
+const CAME_IMAGE_MAX_DOWNLOAD_BYTES = 5 * 1024 * 1024;
 
 export interface CameFullPilotPackageInput {
   targetDepositId?: number;
@@ -127,6 +138,16 @@ export interface CameStockLegacyUncertainResolveInput {
   confirmNoMovementsForLegacyCode?: boolean;
   confirmNoStockForCurrentCode?: boolean;
   confirmNoMovementsForCurrentCode?: boolean;
+  confirmationPhrase?: string;
+}
+
+export interface CameImagePreflightInput {
+  confirmedParentProductCode?: string;
+  confirmedDerivativeProductCode?: string;
+  confirmDerivativeProductCode?: boolean;
+  confirmedTargetScope?: 'PARENT' | 'DERIVATIVE';
+  confirmTargetScope?: boolean;
+  maxImages?: number;
   confirmationPhrase?: string;
 }
 
@@ -217,6 +238,7 @@ interface ProductCreateProviderErrorSummary {
 @Injectable()
 export class CameCatalogPrepService {
   private readonly blingMapper = new BlingProductToCanonicalMapper();
+  private readonly blingImageMapper = new BlingImageToCanonicalMapper();
   private readonly magazordMapper = new CanonicalProductToMagazordSimpleProductMapper();
 
   constructor(
@@ -2645,6 +2667,14 @@ export class CameCatalogPrepService {
           : []),
       ]),
     );
+    const imageVerification = await this.getCameImageVerification(blingProductId);
+    const imageIdempotencyKey = imageVerification.idempotencyKey;
+    const [imageIdempotency, imageSyncLog] = await Promise.all([
+      imageIdempotencyKey ? this.findCameImageUploadIdempotencyKey(imageIdempotencyKey) : null,
+      imageIdempotencyKey
+        ? this.findLatestCameExecutionSyncLog(CAME_IMAGE_UPLOAD_SCOPE, imageIdempotencyKey)
+        : null,
+    ]);
 
     return {
       reportType: 'CAME_FINAL_PILOT_REPORT',
@@ -2763,6 +2793,31 @@ export class CameCatalogPrepService {
           : null,
         preservedStatus: legacyStockIdempotency?.status ?? null,
       },
+      image: {
+        parentProductCode: CAME_PILOT_PARENT_PRODUCT_CODE,
+        derivativeProductCode: CAME_PILOT_DERIVATIVE_PRODUCT_CODE,
+        uploadProviderPath: CAME_IMAGE_MEDIA_UPLOAD_PROVIDER_PATH,
+        relationProviderPath: CAME_IMAGE_DERIVATIVE_MEDIA_PROVIDER_PATH.replace(
+          '{codigoProduto}',
+          CAME_PILOT_PARENT_PRODUCT_CODE,
+        ).replace('{codigo}', CAME_PILOT_DERIVATIVE_PRODUCT_CODE),
+        verification: {
+          found: imageVerification.found,
+          linked: imageVerification.linked,
+          providerPath: imageVerification.providerPath,
+          statusCode: imageVerification.statusCode,
+          responseSummary: imageVerification.responseSummary,
+          rawKeys: imageVerification.rawKeys,
+        },
+        idempotencyKey: imageIdempotencyKey,
+        idempotencySummary: summarizeCameLocalIdempotency(imageIdempotency),
+        syncLogSummary: summarizeCameLocalSyncLog(imageSyncLog),
+        completionEvidence: buildCamePilotCompletionEvidence(
+          imageVerification.found,
+          imageIdempotency,
+          imageSyncLog,
+        ),
+      },
       finalFlags: this.getCameCatalogRealFlagsSnapshot(),
       guardStatus: {
         parentProductExecute: {
@@ -2809,7 +2864,7 @@ export class CameCatalogPrepService {
         },
       },
       negativeConfirmations: {
-        imageUploaded: false,
+        imageUploaded: imageIdempotency?.status !== 'COMPLETED',
         massSyncExecuted: false,
         retriesExecutedInThisReport: false,
         providerWritesExecutedInThisReport: false,
@@ -2817,13 +2872,805 @@ export class CameCatalogPrepService {
       warnings: warningCodes,
       recommendedNextActions: [
         'Manter todas as flags reais false.',
-        'Nao repetir parent, derivacao, preco ou estoque para este piloto; idempotencias estao concluídas.',
+        'Nao repetir parent, derivacao, preco, estoque ou imagem para este piloto quando idempotencias estiverem concluidas.',
         'Usar este relatorio e as leituras read-only como evidencia operacional do piloto.',
-        'Planejar imagem, sync em massa e generalizacao multi-produto em etapas separadas.',
+        'Planejar sync em massa e generalizacao multi-produto em etapas separadas.',
       ],
       writesPerformed: false,
       providerWritesPerformed: false,
     };
+  }
+
+  async getCameImageReadiness(blingProductId: string, input: CameImagePreflightInput = {}) {
+    const account = await this.findCameAccount();
+    const targetScope = input.confirmedTargetScope ?? 'DERIVATIVE';
+    const maxImages = clampPositiveInt(input.maxImages ?? this.config.cameImageMaxImages, 1, 5);
+    const mediaRelationPath = CAME_IMAGE_DERIVATIVE_MEDIA_PROVIDER_PATH.replace(
+      '{codigoProduto}',
+      CAME_PILOT_PARENT_PRODUCT_CODE,
+    ).replace('{codigo}', CAME_PILOT_DERIVATIVE_PRODUCT_CODE);
+    const parentMediaPath = CAME_IMAGE_PARENT_MEDIA_PROVIDER_PATH.replace(
+      '{codigoProduto}',
+      CAME_PILOT_PARENT_PRODUCT_CODE,
+    );
+
+    const [parentVerification, derivativeVerification, rawProduct] = await Promise.all([
+      this.preflightParentProductRead(CAME_PILOT_PARENT_PRODUCT_CODE),
+      this.readProductDerivativeVerification(
+        CAME_PILOT_PARENT_PRODUCT_CODE,
+        CAME_PILOT_DERIVATIVE_PRODUCT_CODE,
+      ),
+      this.blingProducts.getProductById(CAME_ACCOUNT_ID, blingProductId),
+    ]);
+
+    const rawImages = extractRawImages(rawProduct);
+    const imagePlan = this.buildCameImagePlan(rawProduct, rawImages, maxImages);
+    const selectedImage = imagePlan.selectedImages.at(0);
+    const derivativeAllowed = this.config.cameImageAllowedDerivativeCodes.includes(
+      CAME_PILOT_DERIVATIVE_PRODUCT_CODE,
+    );
+    const parentAllowed = this.config.cameImageAllowedParentCodes.includes(
+      CAME_PILOT_PARENT_PRODUCT_CODE,
+    );
+    const targetAllowed = targetScope === 'DERIVATIVE' ? derivativeAllowed : parentAllowed;
+    const targetConfirmed =
+      (input.confirmTargetScope === true || input.confirmDerivativeProductCode === true) &&
+      (input.confirmedTargetScope === undefined || input.confirmedTargetScope === targetScope) &&
+      (targetScope === 'DERIVATIVE'
+        ? input.confirmedDerivativeProductCode === CAME_PILOT_DERIVATIVE_PRODUCT_CODE
+        : input.confirmedParentProductCode === CAME_PILOT_PARENT_PRODUCT_CODE);
+
+    const selectedImageCanonicalKey = selectedImage?.canonicalKey ?? null;
+    const idempotencyKey = selectedImageCanonicalKey
+      ? `${CAME_IMAGE_UPLOAD_SCOPE}:${CAME_ACCOUNT_ID}:${blingProductId}:${CAME_PILOT_PARENT_PRODUCT_CODE}:${CAME_PILOT_DERIVATIVE_PRODUCT_CODE}:${selectedImageCanonicalKey}`
+      : null;
+    const existingImageIdempotency = idempotencyKey
+      ? await this.database.idempotencyKey.findUnique({
+          where: {
+            accountId_scope_key: {
+              accountId: CAME_ACCOUNT_ID,
+              scope: CAME_IMAGE_UPLOAD_SCOPE,
+              key: idempotencyKey,
+            },
+          },
+        })
+      : null;
+
+    const blockers = Array.from(
+      new Set([
+        ...(parentVerification.found ? [] : ['CAME_IMAGE_PARENT_PRODUCT_NOT_FOUND']),
+        ...(derivativeVerification.found ? [] : ['CAME_IMAGE_PRODUCT_DERIVATIVE_NOT_FOUND']),
+        ...(rawImages.length === 0 ? ['CAME_IMAGE_NO_SOURCE_IMAGES_FOUND'] : []),
+        ...(imagePlan.validImages.length === 0 ? ['CAME_IMAGE_NO_VALID_CANDIDATES'] : []),
+        ...(targetScope === 'DERIVATIVE' ? [] : ['CAME_IMAGE_TARGET_SCOPE_NOT_CONFIRMED']),
+        ...(!targetConfirmed ? ['CAME_IMAGE_TARGET_SCOPE_CONFIRMATION_REQUIRED'] : []),
+        ...(!targetAllowed
+          ? [
+              targetScope === 'DERIVATIVE'
+                ? 'CAME_IMAGE_DERIVATIVE_CODE_NOT_ALLOWED'
+                : 'CAME_IMAGE_PARENT_CODE_NOT_ALLOWED',
+            ]
+          : []),
+        ...(existingImageIdempotency?.status === 'COMPLETED'
+          ? ['CAME_IMAGE_ALREADY_UPLOADED_OR_LINKED']
+          : []),
+      ]),
+    );
+
+    return {
+      readinessType: 'CAME_IMAGE_READINESS',
+      blingProductId,
+      sourceBlingAccountId: CAME_ACCOUNT_ID,
+      parentProduct: {
+        code: CAME_PILOT_PARENT_PRODUCT_CODE,
+        found: parentVerification.found,
+        providerPath: parentVerification.providerPath,
+      },
+      productDerivative: {
+        code: CAME_PILOT_DERIVATIVE_PRODUCT_CODE,
+        found: derivativeVerification.found,
+        providerPath: derivativeVerification.providerPath,
+      },
+      openApiContract: {
+        confirmed: true,
+        mediaListProviderPath: CAME_IMAGE_MEDIA_LIST_PROVIDER_PATH,
+        mediaUploadProviderPath: CAME_IMAGE_MEDIA_UPLOAD_PROVIDER_PATH,
+        derivativeMediaProviderPath: mediaRelationPath,
+        parentMediaProviderPath: parentMediaPath,
+        uploadFormat: 'IMAGE_UPLOAD_REQUIRES_BASE64_OR_MULTIPART',
+        relationFormat: 'RELATE_UPLOADED_MEDIA_ID_TO_DERIVATIVE',
+      },
+      target: {
+        recommendedScope: 'DERIVATIVE',
+        selectedScope: targetScope,
+        source: 'OPENAPI_DERIVATIVE_MEDIA_RELATION_DOCUMENTED',
+        confirmed: targetConfirmed,
+        allowlisted: targetAllowed,
+      },
+      sourceImages: {
+        source: 'BLING_PRODUCT_READ_ONLY',
+        rawCount: rawImages.length,
+        rawProductKeys: rawKeys(rawProduct),
+      },
+      imagePlan,
+      requestPreview: {
+        upload: {
+          method: 'POST',
+          providerPath: CAME_IMAGE_MEDIA_UPLOAD_PROVIDER_PATH,
+          resolvedProviderUrlPreview: buildResolvedProviderUrlPreview(
+            account?.magazordBaseUrl,
+            CAME_IMAGE_MEDIA_UPLOAD_PROVIDER_PATH,
+          ),
+          contentType: 'application/json or multipart/form-data',
+          bodyTopLevelKeys: ['tipo', 'plataforma', 'tipoMidia', 'midiaFile', 'nomeArquivo'],
+          binaryIncludedInPreview: false,
+          retryEnabled: false,
+        },
+        relation: {
+          method: 'POST',
+          providerPath: mediaRelationPath,
+          resolvedProviderUrlPreview: buildResolvedProviderUrlPreview(
+            account?.magazordBaseUrl,
+            mediaRelationPath,
+          ),
+          bodyTopLevelKeys: ['midiaId'],
+          retryEnabled: false,
+        },
+      },
+      payloadPreview:
+        selectedImage && selectedImageCanonicalKey
+          ? {
+              upload: {
+                tipo: 6,
+                plataforma: 1,
+                tipoMidia: 1,
+                midiaFile: '[BINARY_OR_BASE64_OMITTED_IN_READINESS]',
+                nomeArquivo: selectedImage.filename,
+              },
+              relation: {
+                midiaId: ['[MEDIA_ID_RETURNED_BY_FUTURE_UPLOAD]'],
+              },
+            }
+          : null,
+      idempotencyPreview: {
+        scope: CAME_IMAGE_UPLOAD_SCOPE,
+        key: idempotencyKey,
+        existingExecutionFound: Boolean(existingImageIdempotency),
+        status: existingImageIdempotency?.status ?? null,
+        wouldUseForFutureRealExecution: true,
+      },
+      flags: {
+        cameImageRealEnabled: this.config.cameImageRealEnabled,
+        cameImageAllowedDerivativeCodes: this.config.cameImageAllowedDerivativeCodes,
+        cameImageAllowedParentCodes: this.config.cameImageAllowedParentCodes,
+        cameImageMaxImages: this.config.cameImageMaxImages,
+        cameImageValidateHeadEnabled: this.config.cameImageValidateHeadEnabled,
+      },
+      blockers,
+      warnings: Array.from(
+        new Set([
+          'CAME_IMAGE_READINESS_READ_ONLY',
+          'CAME_IMAGE_BINARY_NOT_FETCHED_READINESS_ONLY',
+          ...(!this.config.cameImageValidateHeadEnabled
+            ? ['CAME_IMAGE_HEAD_VALIDATION_SKIPPED_BY_CONFIG']
+            : []),
+          ...imagePlan.warnings,
+        ]),
+      ),
+      writesPerformed: false,
+      providerWritesPerformed: false,
+    };
+  }
+
+  async getCameImageSourceDiagnostic(blingProductId: string) {
+    const rawProduct = await this.blingProducts.getProductById(CAME_ACCOUNT_ID, blingProductId);
+    const rawImages = extractRawImages(rawProduct);
+    const imageRelatedKeys = collectImageRelatedKeys(rawProduct);
+    return {
+      diagnosticType: 'CAME_IMAGE_SOURCE_DIAGNOSTIC',
+      blingProductId,
+      source: 'BLING_PRODUCT_READ_ONLY',
+      rawProductKeys: rawKeys(rawProduct),
+      imageRelatedKeys,
+      extractedRawImageCount: rawImages.length,
+      extractedRawImagePreviews: rawImages.map((rawImage, index) =>
+        summarizeRawBlingImageCandidate(rawImage, index),
+      ),
+      explanation:
+        rawImages.length > 0
+          ? 'Bling API usada pelo middleware ja expoe imagem(ns) candidata(s).'
+          : 'Bling API usada pelo middleware ainda nao expoe imagens nos campos conhecidos; pode exigir refresh/cache/sync do Bling ou outro endpoint read-only.',
+      writesPerformed: false,
+      providerWritesPerformed: false,
+    };
+  }
+
+  async getCameImageVerification(blingProductId: string) {
+    const idempotencyKey = await this.resolveCurrentCameImageIdempotencyKey(blingProductId);
+    const [read, idempotency, syncLog] = await Promise.all([
+      this.safeReadCameDerivativeMedia(),
+      idempotencyKey ? this.findCameImageUploadIdempotencyKey(idempotencyKey) : null,
+      idempotencyKey
+        ? this.findLatestCameExecutionSyncLog(CAME_IMAGE_UPLOAD_SCOPE, idempotencyKey)
+        : null,
+    ]);
+
+    return {
+      verificationType: 'CAME_IMAGE_VERIFICATION',
+      blingProductId,
+      parentProductCode: CAME_PILOT_PARENT_PRODUCT_CODE,
+      derivativeProductCode: CAME_PILOT_DERIVATIVE_PRODUCT_CODE,
+      verificationMethod: 'PROVIDER_READ_ONLY',
+      found: read.found,
+      linked: read.found,
+      providerPath: read.providerPath,
+      statusCode: read.statusCode,
+      responseSummary: read.responseSummary,
+      rawKeys: read.rawKeys,
+      idempotencyKey,
+      idempotencySummary: summarizeCameLocalIdempotency(idempotency),
+      syncLogSummary: summarizeCameLocalSyncLog(syncLog),
+      writesPerformed: false,
+      providerWritesPerformed: false,
+    };
+  }
+
+  async executeCameImageRealControlled(blingProductId: string, input: CameImagePreflightInput) {
+    const preflight = await this.getCameImageReadiness(blingProductId, {
+      ...input,
+      maxImages: 1,
+    });
+    const idempotencyKey = preflight.idempotencyPreview.key;
+    const existingIdempotency = idempotencyKey
+      ? await this.findCameImageUploadIdempotencyKey(idempotencyKey)
+      : null;
+    const blockers = Array.from(
+      new Set([
+        ...preflight.blockers,
+        ...(this.config.cameImageRealEnabled ? [] : ['CAME_IMAGE_REAL_DISABLED']),
+        ...(input.confirmationPhrase === CAME_IMAGE_CONFIRMATION_PHRASE
+          ? []
+          : ['CAME_IMAGE_CONFIRMATION_PHRASE_REQUIRED']),
+        ...(preflight.imagePlan.selectedImages.length === 1
+          ? []
+          : ['CAME_IMAGE_SELECTED_IMAGE_COUNT_NOT_ONE']),
+        ...(existingIdempotency?.status === 'COMPLETED'
+          ? ['CAME_IMAGE_ALREADY_UPLOADED_OR_LINKED']
+          : []),
+        ...(existingIdempotency?.status === 'FAILED' &&
+        hasUncertainResultMetadata(existingIdempotency)
+          ? ['CAME_IMAGE_PREVIOUS_UNCERTAIN_RESULT_REQUIRES_MANUAL_VERIFICATION']
+          : []),
+        ...(existingIdempotency?.status === 'FAILED' &&
+        hasPartialImageUploadMetadata(existingIdempotency)
+          ? ['CAME_IMAGE_UPLOAD_COMPLETED_RELATION_FAILED']
+          : []),
+      ]),
+    );
+
+    if (blockers.length > 0 || !idempotencyKey) {
+      return {
+        executionBlocked: true,
+        blockers,
+        warnings: preflight.warnings,
+        preflight,
+        idempotencyPreview: preflight.idempotencyPreview,
+        requestPreview: preflight.requestPreview,
+        payloadPreview: preflight.payloadPreview,
+        antiAccidentalWrite: {
+          providerWritesPerformed: false,
+          writesPerformed: false,
+          blockedBeforeProviderCall: true,
+          realEnabled: this.config.cameImageRealEnabled,
+        },
+        writesPerformed: false,
+        providerWritesPerformed: false,
+      };
+    }
+
+    const idempotencyRecord = await this.database.idempotencyKey.upsert({
+      where: {
+        accountId_scope_key: {
+          accountId: CAME_ACCOUNT_ID,
+          scope: CAME_IMAGE_UPLOAD_SCOPE,
+          key: idempotencyKey,
+        },
+      },
+      update: {
+        status: 'LOCKED',
+        lockedAt: new Date(),
+        metadata: toOptionalPrismaJson({
+          overallStatus: 'LOCKED_BEFORE_IMAGE_UPLOAD',
+          parentProductCode: CAME_PILOT_PARENT_PRODUCT_CODE,
+          derivativeProductCode: CAME_PILOT_DERIVATIVE_PRODUCT_CODE,
+          selectedImage: preflight.imagePlan.selectedImages.at(0),
+        }),
+      },
+      create: {
+        accountId: CAME_ACCOUNT_ID,
+        scope: CAME_IMAGE_UPLOAD_SCOPE,
+        key: idempotencyKey,
+        entity: CAME_IMAGE_UPLOAD_SCOPE,
+        entityId: idempotencyKey,
+        status: 'LOCKED',
+        lockedAt: new Date(),
+        metadata: toOptionalPrismaJson({
+          overallStatus: 'LOCKED_BEFORE_IMAGE_UPLOAD',
+          parentProductCode: CAME_PILOT_PARENT_PRODUCT_CODE,
+          derivativeProductCode: CAME_PILOT_DERIVATIVE_PRODUCT_CODE,
+          selectedImage: preflight.imagePlan.selectedImages.at(0),
+        }),
+      },
+    });
+
+    let providerWritesPerformed = false;
+    let uploadResult: Awaited<ReturnType<MagazordProductsClient['uploadMedia']>> | null = null;
+    let relationResult: Awaited<
+      ReturnType<MagazordProductsClient['relateDerivativeMedia']>
+    > | null = null;
+    let midiaId: number | string | null = null;
+
+    try {
+      const rawProduct = await this.blingProducts.getProductById(CAME_ACCOUNT_ID, blingProductId);
+      const executionCandidate = this.buildCameImageExecutionCandidate(rawProduct);
+      const downloaded = await downloadImageSourceForCame(executionCandidate.sourceUrl);
+      const uploadPayload = {
+        tipo: 6,
+        plataforma: 1,
+        tipoMidia: 1,
+        midiaFile: downloaded.base64,
+        nomeArquivo: executionCandidate.filename,
+      };
+
+      uploadResult = await this.magazordProducts.uploadMedia(CAME_ACCOUNT_ID, uploadPayload, {
+        retryEnabled: false,
+      });
+      providerWritesPerformed = true;
+      midiaId = extractProviderMediaId(uploadResult.response);
+
+      await this.database.idempotencyKey.update({
+        where: { id: idempotencyRecord.id },
+        data: {
+          metadata: toOptionalPrismaJson({
+            overallStatus: 'UPLOAD_COMPLETED_RELATION_PENDING',
+            upload: {
+              status: 'SUCCESS',
+              providerPath: uploadResult.providerPath,
+              providerWritesPerformed: true,
+              providerStatusCode: uploadResult.statusCode,
+              requestId: uploadResult.requestId,
+              durationMs: uploadResult.durationMs,
+              midiaId,
+              responseSummary: summarizeProviderMediaResponse(uploadResult.response),
+            },
+            relation: { status: 'PENDING' },
+          }),
+        },
+      });
+
+      if (!midiaId) {
+        throw new ValidationDomainError('Magazord media upload did not return a media id', {
+          code: 'CAME_IMAGE_UPLOAD_RESPONSE_WITHOUT_MEDIA_ID',
+          responseSummary: summarizeProviderMediaResponse(uploadResult.response),
+        });
+      }
+
+      relationResult = await this.magazordProducts.relateDerivativeMedia(
+        CAME_ACCOUNT_ID,
+        CAME_PILOT_PARENT_PRODUCT_CODE,
+        CAME_PILOT_DERIVATIVE_PRODUCT_CODE,
+        { midiaId: [normalizeProviderMediaIdForRelation(midiaId)] },
+        { retryEnabled: false },
+      );
+      providerWritesPerformed = true;
+
+      await this.database.idempotencyKey.update({
+        where: { id: idempotencyRecord.id },
+        data: {
+          status: 'COMPLETED',
+          completedAt: new Date(),
+          metadata: toOptionalPrismaJson({
+            overallStatus: 'COMPLETED',
+            parentProductCode: CAME_PILOT_PARENT_PRODUCT_CODE,
+            derivativeProductCode: CAME_PILOT_DERIVATIVE_PRODUCT_CODE,
+            selectedImage: preflight.imagePlan.selectedImages.at(0),
+            upload: {
+              status: 'SUCCESS',
+              providerPath: uploadResult.providerPath,
+              providerWritesPerformed: true,
+              providerStatusCode: uploadResult.statusCode,
+              requestId: uploadResult.requestId,
+              durationMs: uploadResult.durationMs,
+              midiaId,
+              responseSummary: summarizeProviderMediaResponse(uploadResult.response),
+            },
+            relation: {
+              status: 'SUCCESS',
+              providerPath: relationResult.providerPath,
+              providerWritesPerformed: true,
+              providerStatusCode: relationResult.statusCode,
+              requestId: relationResult.requestId,
+              durationMs: relationResult.durationMs,
+              responseSummary: sanitizeJsonForDiagnostics(relationResult.response),
+            },
+            providerWritesPerformed: true,
+            manualVerificationRequired: false,
+          }),
+        },
+      });
+
+      const syncLog = await this.database.syncLog.create({
+        data: {
+          accountId: CAME_ACCOUNT_ID,
+          entity: CAME_IMAGE_UPLOAD_SCOPE,
+          entityId: idempotencyKey,
+          action: 'CAME_IMAGE_UPLOAD_AND_LINK_REAL_CONTROLLED',
+          direction: 'BLING_TO_MAGAZORD',
+          status: 'SUCCESS',
+          message: 'CAME image uploaded and linked to product derivative',
+          requestPayload: toOptionalPrismaJson({
+            uploadProviderPath: uploadResult.providerPath,
+            relationProviderPath: relationResult.providerPath,
+            parentProductCode: CAME_PILOT_PARENT_PRODUCT_CODE,
+            derivativeProductCode: CAME_PILOT_DERIVATIVE_PRODUCT_CODE,
+            fileName: executionCandidate.filename,
+          }),
+          responsePayload: toOptionalPrismaJson({
+            upload: summarizeProviderMediaResponse(uploadResult.response),
+            relation: sanitizeJsonForDiagnostics(relationResult.response),
+            midiaId,
+          }),
+          requestId: relationResult.requestId,
+          retryable: false,
+        },
+      });
+
+      return {
+        executionBlocked: false,
+        productImageCreationStatus: 'UPLOADED_AND_LINKED_BY_PROVIDER',
+        uploadResult: {
+          providerPath: uploadResult.providerPath,
+          statusCode: uploadResult.statusCode,
+          requestId: uploadResult.requestId,
+          durationMs: uploadResult.durationMs,
+          responseSummary: summarizeProviderMediaResponse(uploadResult.response),
+        },
+        relationResult: {
+          providerPath: relationResult.providerPath,
+          statusCode: relationResult.statusCode,
+          requestId: relationResult.requestId,
+          durationMs: relationResult.durationMs,
+          responseSummary: sanitizeJsonForDiagnostics(relationResult.response),
+        },
+        midiaId,
+        idempotencyKey,
+        idempotencyStatus: 'COMPLETED',
+        syncLogSummary: {
+          id: syncLog.id,
+          status: syncLog.status,
+          action: syncLog.action,
+          requestId: syncLog.requestId,
+        },
+        writesPerformed: true,
+        providerWritesPerformed,
+        providerWriteCount: 2,
+        nextRecommendedAction:
+          'Desligar CAME_IMAGE_REAL_ENABLED=false e verificar a midia vinculada por leitura.',
+      };
+    } catch (error) {
+      const partialUploadCompleted = uploadResult !== null;
+      const uncertain = isAmbiguousProviderError(error);
+      const errorCode = partialUploadCompleted
+        ? 'CAME_IMAGE_UPLOAD_COMPLETED_RELATION_FAILED'
+        : uncertain
+          ? 'CAME_IMAGE_UPLOAD_PROVIDER_UNCERTAIN_RESULT'
+          : 'CAME_IMAGE_UPLOAD_OR_RELATION_PROVIDER_ERROR';
+
+      await this.database.idempotencyKey.update({
+        where: { id: idempotencyRecord.id },
+        data: {
+          status: 'FAILED',
+          metadata: toOptionalPrismaJson({
+            overallStatus: errorCode,
+            parentProductCode: CAME_PILOT_PARENT_PRODUCT_CODE,
+            derivativeProductCode: CAME_PILOT_DERIVATIVE_PRODUCT_CODE,
+            upload: uploadResult
+              ? {
+                  status: 'SUCCESS',
+                  providerPath: uploadResult.providerPath,
+                  providerWritesPerformed: true,
+                  providerStatusCode: uploadResult.statusCode,
+                  requestId: uploadResult.requestId,
+                  durationMs: uploadResult.durationMs,
+                  midiaId,
+                  responseSummary: summarizeProviderMediaResponse(uploadResult.response),
+                }
+              : {
+                  status: uncertain ? 'UNCERTAIN' : 'FAILED',
+                  providerPath: CAME_IMAGE_MEDIA_UPLOAD_PROVIDER_PATH,
+                  providerWritesPerformed,
+                },
+            relation: relationResult
+              ? {
+                  status: 'SUCCESS',
+                  providerPath: relationResult.providerPath,
+                  providerWritesPerformed: true,
+                  providerStatusCode: relationResult.statusCode,
+                  requestId: relationResult.requestId,
+                  durationMs: relationResult.durationMs,
+                }
+              : {
+                  status: partialUploadCompleted ? (uncertain ? 'UNCERTAIN' : 'FAILED') : 'SKIPPED',
+                  providerPath: CAME_IMAGE_DERIVATIVE_MEDIA_PROVIDER_PATH.replace(
+                    '{codigoProduto}',
+                    CAME_PILOT_PARENT_PRODUCT_CODE,
+                  ).replace('{codigo}', CAME_PILOT_DERIVATIVE_PRODUCT_CODE),
+                  providerWritesPerformed: partialUploadCompleted,
+                },
+            providerWritesPerformed,
+            uncertainResult: uncertain,
+            manualVerificationRequired: uncertain || partialUploadCompleted,
+            errorCode,
+            errorMessage: error instanceof Error ? error.message : 'Unknown image execution error',
+            errorDetails:
+              error instanceof ApplicationError
+                ? sanitizeJsonForDiagnostics(error.details)
+                : sanitizeJsonForDiagnostics(error),
+          }),
+        },
+      });
+
+      const syncLog = await this.database.syncLog.create({
+        data: {
+          accountId: CAME_ACCOUNT_ID,
+          entity: CAME_IMAGE_UPLOAD_SCOPE,
+          entityId: idempotencyKey,
+          action: 'CAME_IMAGE_UPLOAD_AND_LINK_REAL_CONTROLLED',
+          direction: 'BLING_TO_MAGAZORD',
+          status: 'ERROR',
+          message: error instanceof Error ? error.message : 'CAME image upload/link failed',
+          requestPayload: toOptionalPrismaJson({
+            uploadProviderPath: CAME_IMAGE_MEDIA_UPLOAD_PROVIDER_PATH,
+            relationProviderPath: CAME_IMAGE_DERIVATIVE_MEDIA_PROVIDER_PATH.replace(
+              '{codigoProduto}',
+              CAME_PILOT_PARENT_PRODUCT_CODE,
+            ).replace('{codigo}', CAME_PILOT_DERIVATIVE_PRODUCT_CODE),
+            parentProductCode: CAME_PILOT_PARENT_PRODUCT_CODE,
+            derivativeProductCode: CAME_PILOT_DERIVATIVE_PRODUCT_CODE,
+          }),
+          responsePayload: toOptionalPrismaJson({
+            upload: uploadResult ? summarizeProviderMediaResponse(uploadResult.response) : null,
+            relation: relationResult ? sanitizeJsonForDiagnostics(relationResult.response) : null,
+            midiaId,
+            manualVerificationRequired: uncertain || partialUploadCompleted,
+          }),
+          errorCode,
+          errorStack: error instanceof Error ? error.stack : undefined,
+          retryable: false,
+        },
+      });
+
+      return {
+        executionBlocked: false,
+        productImageCreationStatus: errorCode,
+        uploadResult: uploadResult
+          ? {
+              providerPath: uploadResult.providerPath,
+              statusCode: uploadResult.statusCode,
+              requestId: uploadResult.requestId,
+              responseSummary: summarizeProviderMediaResponse(uploadResult.response),
+            }
+          : null,
+        relationResult: relationResult
+          ? {
+              providerPath: relationResult.providerPath,
+              statusCode: relationResult.statusCode,
+              requestId: relationResult.requestId,
+              responseSummary: sanitizeJsonForDiagnostics(relationResult.response),
+            }
+          : null,
+        midiaId,
+        idempotencyKey,
+        idempotencyStatus: 'FAILED',
+        syncLogSummary: {
+          id: syncLog.id,
+          status: syncLog.status,
+          errorCode: syncLog.errorCode,
+        },
+        manualVerificationRequired: uncertain || partialUploadCompleted,
+        writesPerformed: true,
+        providerWritesPerformed,
+        providerWriteCount: providerWritesPerformed ? (partialUploadCompleted ? 1 : 0) : 0,
+      };
+    }
+  }
+
+  private buildCameImagePlan(rawProduct: unknown, rawImages: unknown[], maxImages: number) {
+    const canonicalProduct = buildFallbackCanonicalProduct(CAME_ACCOUNT_ID, rawProduct);
+    const mapped = rawImages.map((rawImage, index) => {
+      try {
+        const result = this.blingImageMapper.mapImage(
+          CAME_ACCOUNT_ID,
+          {
+            parentExternalId: canonicalProduct.externalId,
+            parentSku: canonicalProduct.sku,
+            variationSku: CAME_PILOT_DERIVATIVE_PRODUCT_CODE,
+          },
+          rawImage,
+          index,
+        );
+        const privateNetworkBlocker = isPrivateNetworkImageUrl(result.image.normalizedUrl)
+          ? 'CAME_IMAGE_URL_PRIVATE_NETWORK_BLOCKED'
+          : null;
+        const contentTypeBlocker =
+          result.image.mimeType &&
+          !['image/jpeg', 'image/png', 'image/webp'].includes(result.image.mimeType)
+            ? 'CAME_IMAGE_UNSUPPORTED_CONTENT_TYPE'
+            : null;
+        const blockers = [privateNetworkBlocker, contentTypeBlocker].filter(Boolean) as string[];
+        const canonicalUrl = canonicalizeImageUrlForIdempotency(result.image.normalizedUrl);
+        return {
+          source: 'BLING',
+          urlPreview: sanitizeImageUrlForLogs(result.image.normalizedUrl),
+          canonicalUrlPreview: sanitizeImageUrlForLogs(canonicalUrl),
+          filename: buildCameImageFilename(result.image.normalizedUrl, result.image.fileExtension),
+          mimeType: result.image.mimeType ?? null,
+          width: result.image.width ?? null,
+          height: result.image.height ?? null,
+          order: result.image.position,
+          isMain: result.image.isPrimary,
+          canonicalKey: calculateImageSourceHash({
+            target: 'DERIVATIVE',
+            parentProductCode: CAME_PILOT_PARENT_PRODUCT_CODE,
+            derivativeProductCode: CAME_PILOT_DERIVATIVE_PRODUCT_CODE,
+            canonicalUrl,
+            position: result.image.position,
+          }).slice(0, 24),
+          blockers,
+          warnings: result.warnings,
+        };
+      } catch (error) {
+        return {
+          source: 'BLING',
+          urlPreview: null,
+          canonicalUrlPreview: null,
+          filename: null,
+          mimeType: null,
+          width: null,
+          height: null,
+          order: index,
+          isMain: false,
+          canonicalKey: null,
+          blockers: ['CAME_IMAGE_URL_INVALID'],
+          warnings: [error instanceof Error ? error.message : 'Invalid image candidate'],
+        };
+      }
+    });
+    const seen = new Set<string>();
+    const deduped = mapped.map((candidate) => {
+      if (!candidate.canonicalUrlPreview) return candidate;
+      if (seen.has(candidate.canonicalUrlPreview)) {
+        return {
+          ...candidate,
+          blockers: [...candidate.blockers, 'CAME_IMAGE_DUPLICATE_SOURCE_URL'],
+        };
+      }
+      seen.add(candidate.canonicalUrlPreview);
+      return candidate;
+    });
+    const validImages = deduped
+      .filter((candidate) => candidate.blockers.length === 0)
+      .sort((a, b) => Number(b.isMain) - Number(a.isMain) || a.order - b.order);
+    const selectedImages = validImages.slice(0, maxImages).map((candidate, index) => ({
+      ...candidate,
+      order: index,
+      isMain: index === 0,
+    }));
+    return {
+      maxImages,
+      validImages,
+      selectedImages,
+      ignoredImages: deduped.filter((candidate) => candidate.blockers.length > 0),
+      warnings: Array.from(new Set(deduped.flatMap((candidate) => candidate.warnings))),
+    };
+  }
+
+  private buildCameImageExecutionCandidate(rawProduct: unknown) {
+    const rawImages = extractRawImages(rawProduct);
+    const canonicalProduct = buildFallbackCanonicalProduct(CAME_ACCOUNT_ID, rawProduct);
+    const candidates = rawImages
+      .map((rawImage, index) => {
+        const result = this.blingImageMapper.mapImage(
+          CAME_ACCOUNT_ID,
+          {
+            parentExternalId: canonicalProduct.externalId,
+            parentSku: canonicalProduct.sku,
+            variationSku: CAME_PILOT_DERIVATIVE_PRODUCT_CODE,
+          },
+          rawImage,
+          index,
+        );
+        const canonicalUrl = canonicalizeImageUrlForIdempotency(result.image.normalizedUrl);
+        return {
+          sourceUrl: result.image.normalizedUrl,
+          canonicalUrl,
+          filename: buildCameImageFilename(result.image.normalizedUrl, result.image.fileExtension),
+          position: result.image.position,
+          isPrimary: result.image.isPrimary,
+          privateNetwork: isPrivateNetworkImageUrl(result.image.normalizedUrl),
+          unsupportedType:
+            result.image.mimeType &&
+            !['image/jpeg', 'image/png', 'image/webp'].includes(result.image.mimeType),
+        };
+      })
+      .filter((candidate) => !candidate.privateNetwork && !candidate.unsupportedType)
+      .sort((a, b) => Number(b.isPrimary) - Number(a.isPrimary) || a.position - b.position);
+
+    const selected = candidates.at(0);
+    if (!selected) {
+      throw new ValidationDomainError('No valid CAME image candidate available for execution', {
+        code: 'CAME_IMAGE_NO_VALID_CANDIDATES',
+      });
+    }
+    return selected;
+  }
+
+  private async findCameImageUploadIdempotencyKey(idempotencyKey: string) {
+    return await this.database.idempotencyKey.findUnique({
+      where: {
+        accountId_scope_key: {
+          accountId: CAME_ACCOUNT_ID,
+          scope: CAME_IMAGE_UPLOAD_SCOPE,
+          key: idempotencyKey,
+        },
+      },
+    });
+  }
+
+  private async resolveCurrentCameImageIdempotencyKey(blingProductId: string) {
+    try {
+      const readiness = await this.getCameImageReadiness(blingProductId, {
+        confirmedDerivativeProductCode: CAME_PILOT_DERIVATIVE_PRODUCT_CODE,
+        confirmDerivativeProductCode: true,
+        maxImages: 1,
+      });
+      return readiness.idempotencyPreview.key;
+    } catch {
+      return null;
+    }
+  }
+
+  private async safeReadCameDerivativeMedia() {
+    const providerPath = CAME_IMAGE_DERIVATIVE_MEDIA_PROVIDER_PATH.replace(
+      '{codigoProduto}',
+      CAME_PILOT_PARENT_PRODUCT_CODE,
+    ).replace('{codigo}', CAME_PILOT_DERIVATIVE_PRODUCT_CODE);
+    try {
+      const read = await this.magazordProducts.listDerivativeMedia(
+        CAME_ACCOUNT_ID,
+        CAME_PILOT_PARENT_PRODUCT_CODE,
+        CAME_PILOT_DERIVATIVE_PRODUCT_CODE,
+      );
+      return {
+        found: read.found,
+        providerPath: read.providerPath,
+        statusCode: read.statusCode,
+        responseSummary: summarizeProviderMediaListResponse(read.response),
+        response: sanitizeJsonForDiagnostics(read.response),
+        rawKeys: rawKeys(read.response),
+      };
+    } catch (error) {
+      return {
+        found: false,
+        providerPath,
+        statusCode: error instanceof ApplicationError ? error.statusCode : undefined,
+        responseSummary: null,
+        response: null,
+        rawKeys: [],
+        errorCode: error instanceof ApplicationError ? error.code : 'CAME_IMAGE_MEDIA_READ_FAILED',
+        errorMessage: error instanceof Error ? error.message : 'Image media read failed',
+      };
+    }
   }
 
   async getCamePriceTablesDiagnostic(blingProductId: string) {
@@ -4149,7 +4996,9 @@ export class CameCatalogPrepService {
           accountId: CAME_ACCOUNT_ID,
           entity,
           entityId,
-          action: 'EXECUTE_REAL_CONTROLLED',
+          action: {
+            in: ['EXECUTE_REAL_CONTROLLED', 'CAME_IMAGE_UPLOAD_AND_LINK_REAL_CONTROLLED'],
+          },
         },
         orderBy: { createdAt: 'desc' },
       });
@@ -4165,6 +5014,7 @@ export class CameCatalogPrepService {
       camePriceRealEnabled: this.config.camePriceRealEnabled,
       cameStockMovementRealEnabled: this.config.cameStockMovementRealEnabled,
       cameProductRealEnabled: this.config.cameProductRealEnabled,
+      cameImageRealEnabled: this.config.cameImageRealEnabled,
     };
   }
 
@@ -7824,6 +8674,231 @@ function buildResolvedProviderUrlPreview(baseUrl: string | null | undefined, pro
   if (!normalizedBase) return providerPath;
   const normalizedPath = providerPath.startsWith('/') ? providerPath : `/${providerPath}`;
   return `${normalizedBase}${normalizedPath}`.replace(/\/api\/api\//g, '/api/');
+}
+
+function clampPositiveInt(value: unknown, fallback: number, max: number) {
+  const parsed = typeof value === 'number' ? value : Number(value);
+  if (!Number.isInteger(parsed) || parsed <= 0) return fallback;
+  return Math.min(parsed, max);
+}
+
+function canonicalizeImageUrlForIdempotency(url: string) {
+  const parsed = new URL(url);
+  const sensitiveKeys = [
+    'token',
+    'access_token',
+    'api_key',
+    'apikey',
+    'key',
+    'signature',
+    'secret',
+    'password',
+    'auth',
+    'awsaccesskeyid',
+    'expires',
+    'x-amz-algorithm',
+    'x-amz-credential',
+    'x-amz-date',
+    'x-amz-expires',
+    'x-amz-security-token',
+    'x-amz-signature',
+    'x-amz-signedheaders',
+  ];
+  for (const key of Array.from(parsed.searchParams.keys())) {
+    if (sensitiveKeys.includes(key.toLowerCase())) parsed.searchParams.delete(key);
+  }
+  parsed.searchParams.sort();
+  return parsed.toString();
+}
+
+function buildCameImageFilename(url: string, extension?: string) {
+  const parsed = new URL(url);
+  const pathnameName = parsed.pathname.split('/').filter(Boolean).pop();
+  if (pathnameName && /\.[a-z0-9]+$/i.test(pathnameName)) return pathnameName;
+  return `came-${CAME_PILOT_DERIVATIVE_PRODUCT_CODE}.${extension ?? 'jpg'}`;
+}
+
+function isPrivateNetworkImageUrl(url: string) {
+  const hostname = new URL(url).hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    hostname === 'localhost' ||
+    hostname.endsWith('.localhost') ||
+    hostname.endsWith('.local') ||
+    hostname === '::1' ||
+    hostname.startsWith('fc') ||
+    hostname.startsWith('fd') ||
+    hostname.startsWith('fe80')
+  ) {
+    return true;
+  }
+  const parts = hostname.split('.').map((part) => Number(part));
+  if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part))) return false;
+  const [a, b] = parts;
+  return a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+}
+
+function collectImageRelatedKeys(value: unknown, prefix = '', depth = 0): string[] {
+  if (depth > 5 || !isRecord(value)) return [];
+  const matches: string[] = [];
+  for (const [key, entry] of Object.entries(value)) {
+    const path = prefix ? `${prefix}.${key}` : key;
+    if (/(imagem|imagens|foto|fotos|midia|midias|media|url|src|link)/i.test(key)) {
+      matches.push(path);
+    }
+    if (isRecord(entry) || Array.isArray(entry)) {
+      const nestedItems = Array.isArray(entry) ? entry : [entry];
+      for (const nested of nestedItems.slice(0, 5)) {
+        matches.push(...collectImageRelatedKeys(nested, path, depth + 1));
+      }
+    }
+  }
+  return Array.from(new Set(matches)).slice(0, 50);
+}
+
+function summarizeRawBlingImageCandidate(rawImage: unknown, index: number) {
+  const record =
+    typeof rawImage === 'string' ? { url: rawImage } : isRecord(rawImage) ? rawImage : {};
+  const url =
+    readStringField(record, 'url') ??
+    readStringField(record, 'link') ??
+    readStringField(record, 'src') ??
+    readStringField(record, 'imagemURL') ??
+    (typeof record.imagem === 'string' ? record.imagem : undefined);
+  return {
+    index,
+    rawKeys: rawKeys(rawImage),
+    urlPreview: url ? sanitizeImageUrlForLogs(url) : null,
+    filename: readStringField(record, 'nome') ?? readStringField(record, 'filename') ?? null,
+    order: readNumberField(record, 'ordem') ?? readNumberField(record, 'position') ?? null,
+    isMain: readUnknownField(record, 'principal') ?? null,
+  };
+}
+
+async function downloadImageSourceForCame(url: string) {
+  if (isPrivateNetworkImageUrl(url)) {
+    throw new ValidationDomainError('CAME image source URL points to a private network', {
+      code: 'CAME_IMAGE_URL_PRIVATE_NETWORK_BLOCKED',
+      urlPreview: sanitizeImageUrlForLogs(url),
+    });
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => {
+    controller.abort();
+  }, 15_000);
+  try {
+    const response = await fetch(url, {
+      method: 'GET',
+      signal: controller.signal,
+      redirect: 'follow',
+    });
+    if (!response.ok) {
+      throw new ValidationDomainError('CAME image source is not accessible', {
+        code: 'CAME_IMAGE_SOURCE_NOT_ACCESSIBLE',
+        statusCode: response.status,
+        urlPreview: sanitizeImageUrlForLogs(url),
+      });
+    }
+    const contentLength = response.headers.get('content-length');
+    if (contentLength && Number(contentLength) > CAME_IMAGE_MAX_DOWNLOAD_BYTES) {
+      throw new ValidationDomainError('CAME image source is too large', {
+        code: 'CAME_IMAGE_TOO_LARGE',
+        maxBytes: CAME_IMAGE_MAX_DOWNLOAD_BYTES,
+        contentLength: Number(contentLength),
+      });
+    }
+    const contentType = response.headers.get('content-type') ?? null;
+    if (contentType && !/^image\/(jpeg|png|webp)/i.test(contentType)) {
+      throw new ValidationDomainError('CAME image source content type is unsupported', {
+        code: 'CAME_IMAGE_UNSUPPORTED_CONTENT_TYPE',
+        contentType,
+      });
+    }
+    const bytes = Buffer.from(await response.arrayBuffer());
+    if (bytes.length > CAME_IMAGE_MAX_DOWNLOAD_BYTES) {
+      throw new ValidationDomainError('CAME image source is too large', {
+        code: 'CAME_IMAGE_TOO_LARGE',
+        maxBytes: CAME_IMAGE_MAX_DOWNLOAD_BYTES,
+        byteLength: bytes.length,
+      });
+    }
+    return {
+      base64: bytes.toString('base64'),
+      byteLength: bytes.length,
+      contentType,
+    };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function extractProviderMediaId(response: unknown): number | string | null {
+  if (!isRecord(response)) return null;
+  const data = response.data;
+  if (isRecord(data)) {
+    const id = data.id ?? data.midiaId ?? data.codigo;
+    if (typeof id === 'string' || typeof id === 'number') return id;
+  }
+  const id = response.id ?? response.midiaId;
+  if (typeof id === 'string' || typeof id === 'number') return id;
+  return null;
+}
+
+function normalizeProviderMediaIdForRelation(midiaId: number | string): number | string {
+  if (typeof midiaId === 'number') return midiaId;
+  const parsed = Number(midiaId);
+  return Number.isInteger(parsed) ? parsed : midiaId;
+}
+
+function summarizeProviderMediaResponse(response: unknown) {
+  if (!isRecord(response)) return sanitizeJsonForDiagnostics(response);
+  const data = isRecord(response.data) ? response.data : {};
+  return {
+    status: readStringField(response, 'status') ?? null,
+    id: readUnknownField(data, 'id') ?? readUnknownField(response, 'id') ?? null,
+    nomeArquivo: readStringField(data, 'nomeArquivo') ?? null,
+    path: readStringField(data, 'path') ?? null,
+    rawKeys: rawKeys(response),
+    dataKeys: rawKeys(data),
+  };
+}
+
+function summarizeProviderMediaListResponse(response: unknown) {
+  if (!isRecord(response)) return sanitizeJsonForDiagnostics(response);
+  const data = response.data;
+  const total = readUnknownField(response, 'total') ?? readUnknownField(response, 'totalRegistros');
+  return {
+    status: readStringField(response, 'status') ?? null,
+    total: total ?? (Array.isArray(data) ? data.length : null),
+    rawKeys: rawKeys(response),
+    dataPreview: Array.isArray(data)
+      ? data.slice(0, 3).map((entry) => sanitizeJsonForDiagnostics(entry))
+      : sanitizeJsonForDiagnostics(data),
+  };
+}
+
+function isAmbiguousProviderError(error: unknown): boolean {
+  if (error instanceof ApplicationError && isRecord(error.details)) {
+    const status = Number(error.details.providerStatusCode);
+    const rawProviderErrorCode = error.details.providerErrorCode;
+    const providerErrorCode = typeof rawProviderErrorCode === 'string' ? rawProviderErrorCode : '';
+    return (
+      status >= 500 ||
+      [
+        'TIMEOUT',
+        'NETWORK_ERROR',
+        'BAD_GATEWAY',
+        'SERVICE_UNAVAILABLE',
+        'GATEWAY_TIMEOUT',
+      ].includes(providerErrorCode)
+    );
+  }
+  return false;
+}
+
+function hasPartialImageUploadMetadata(record: { metadata?: unknown } | null | undefined) {
+  if (!record || !isRecord(record.metadata)) return false;
+  return record.metadata.overallStatus === 'CAME_IMAGE_UPLOAD_COMPLETED_RELATION_FAILED';
 }
 
 function buildPreviousStockMovementAttemptSummary(
