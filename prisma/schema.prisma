@@ -1,0 +1,936 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum SyncStatus {
+  PENDING
+  VALIDATING
+  CREATING
+  UPDATING
+  SYNCED
+  ERROR
+  DISABLED
+  SKIPPED
+}
+
+enum OrderSyncStatus {
+  NEW
+  IMPORTING
+  IMPORTED_TO_BLING
+  WAITING_INVOICE
+  INVOICED
+  INVOICE_SENT_TO_MAGAZORD
+  CANCELLED
+  ERROR
+  SKIPPED
+}
+
+enum OrderSubMappingStatus {
+  PENDING
+  READY
+  BLOCKED
+  IMPORTED_TO_BLING
+  LINKED_AFTER_PROVIDER_SUCCESS
+  ERROR
+  CANCELED_MANUALLY
+}
+
+enum InvoiceStatus {
+  WAITING
+  ISSUED
+  AUTHORIZED
+  SENT_TO_MAGAZORD
+  CANCELLED
+  REJECTED
+  ERROR
+  SKIPPED
+}
+
+enum SyncDirection {
+  BLING_TO_MAGAZORD
+  MAGAZORD_TO_BLING
+  INTERNAL
+}
+
+enum SyncLogStatus {
+  SUCCESS
+  ERROR
+  WARNING
+  INFO
+  RETRYING
+  SKIPPED
+}
+
+enum CancellationSource {
+  BLING
+  MAGAZORD
+  MIDDLEWARE
+}
+
+enum CancellationEventType {
+  INVOICE_CANCELED
+  INVOICE_REJECTED
+  INVOICE_DENIED
+  ORDER_CANCELED
+  UNKNOWN
+}
+
+enum JobAttemptStatus {
+  PENDING
+  RUNNING
+  SUCCESS
+  ERROR
+  RETRYING
+  DEAD
+}
+
+enum IdempotencyStatus {
+  LOCKED
+  COMPLETED
+  FAILED
+  EXPIRED
+}
+
+enum PollingSource {
+  MAGAZORD
+  BLING
+}
+
+enum PollingResource {
+  ORDERS
+  INVOICES
+  FISCAL_EVENTS
+}
+
+enum PollingCursorStatus {
+  IDLE
+  RUNNING
+  ERROR
+}
+
+enum PollingRunStatus {
+  RUNNING
+  SUCCESS
+  PARTIAL
+  ERROR
+  SKIPPED
+}
+
+enum PollingRunMode {
+  MANUAL
+  SCHEDULED
+}
+
+enum ProductType {
+  SIMPLE
+  VARIATION_PARENT
+  VARIATION_CHILD
+  KIT
+  UNKNOWN
+}
+
+enum AttributeType {
+  TEXT
+  NUMBER
+  BOOLEAN
+  SELECT
+  MULTI_SELECT
+  UNKNOWN
+}
+
+enum BlingOAuthStateStatus {
+  PENDING
+  USED
+  EXPIRED
+  INVALIDATED
+}
+
+enum PilotRunStatus {
+  DRAFT
+  READY
+  RUNNING
+  PAUSED
+  ABORTED
+  COMPLETED
+  FAILED
+}
+
+enum PilotRunMode {
+  DRY_RUN_ONLY
+  REAL_CONTROLLED
+}
+
+enum PilotRunStepStatus {
+  PENDING
+  READY
+  RUNNING
+  PASSED
+  FAILED
+  SKIPPED
+  MANUAL_VERIFICATION_REQUIRED
+}
+
+enum FirstRealOrderWizardStatus {
+  CREATED
+  PRECHECKING
+  WAITING_FOR_ORDER_SELECTION
+  ORDER_PREVIEWED
+  WAITING_FOR_SKU_MAPPING
+  ORDER_PREPARED
+  DRY_RUN_READY
+  DRY_RUN_PASSED
+  READY_FOR_PROMOTION
+  PROMOTED_REAL_CONTROLLED
+  READY_FOR_REAL_EXECUTION
+  REAL_EXECUTION_DONE
+  MANUAL_VERIFICATION_PENDING
+  COMPLETED
+  PAUSED
+  ABORTED
+  FAILED
+}
+
+enum FirstRealOrderWizardMode {
+  ASSISTED_DRY_RUN
+  ASSISTED_REAL_CONTROLLED
+}
+
+enum MagazordAuthStrategy {
+  BEARER_TOKEN
+  X_API_KEY
+  BASIC_AUTH
+  TOKEN_SECRET
+  CUSTOM_HEADERS
+  QUERY_TOKEN
+}
+
+model IntegrationAccount {
+  id                         String                        @id @default(uuid())
+  name                       String
+  slug                       String                        @unique
+  active                     Boolean                       @default(true)
+  blingAccessTokenEncrypted  String?
+  blingRefreshTokenEncrypted String?
+  blingTokenExpiresAt        DateTime?
+  blingClientIdEncrypted     String?
+  blingClientSecretEncrypted String?
+  blingTokenType             String?
+  blingScopes                String?
+  blingAuthorizedAt          DateTime?
+  blingLastRefreshAt         DateTime?
+  magazordBaseUrl            String?
+  magazordApiTokenEncrypted  String?
+  magazordApiSecretEncrypted String?
+  magazordAuthStrategy       MagazordAuthStrategy          @default(BEARER_TOKEN)
+  settings                   Json?
+  createdAt                  DateTime                      @default(now())
+  updatedAt                  DateTime                      @updatedAt
+  productMappings            ProductMapping[]
+  productVariationMappings   ProductVariationMapping[]
+  productImageMappings       ProductImageMapping[]
+  categoryMappings           CategoryMapping[]
+  brandMappings              BrandMapping[]
+  attributeMappings          AttributeMapping[]
+  categoryAttributeMappings  CategoryAttributeMapping[]
+  priceSyncHistory           PriceSyncHistory[]
+  stockSyncHistory           StockSyncHistory[]
+  orderMappings              OrderMapping[]
+  sourceOrderSubMappings     OrderSubMapping[]              @relation("OrderSubMappingSourceAccount")
+  invoiceMappings            InvoiceMapping[]
+  cancellationEvents         CancellationEvent[]
+  syncLogs                   SyncLog[]
+  jobAttempts                JobAttempt[]
+  idempotencyKeys            IdempotencyKey[]
+  blingOAuthStates           BlingOAuthState[]
+  pollingCursors             PollingCursor[]
+  pollingRuns                PollingRun[]
+  pilotRuns                  PilotRun[]
+  firstRealOrderSessions     FirstRealOrderWizardSession[]
+}
+
+model BlingOAuthState {
+  id          String                @id @default(uuid())
+  accountId   String
+  stateHash   String
+  redirectUri String
+  status      BlingOAuthStateStatus @default(PENDING)
+  expiresAt   DateTime
+  usedAt      DateTime?
+  metadata    Json?
+  createdAt   DateTime              @default(now())
+  updatedAt   DateTime              @updatedAt
+  account     IntegrationAccount    @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@unique([accountId, stateHash])
+  @@index([stateHash])
+  @@index([status])
+  @@index([expiresAt])
+}
+
+model PilotRun {
+  id                      String             @id @default(uuid())
+  accountId               String
+  name                    String
+  status                  PilotRunStatus     @default(DRAFT)
+  mode                    PilotRunMode       @default(DRY_RUN_ONLY)
+  startedAt               DateTime?
+  finishedAt              DateTime?
+  abortedAt               DateTime?
+  abortReason             String?
+  createdBy               String?
+  accountSlug             String?
+  allowedSkus             Json?
+  allowedMagazordOrderIds Json?
+  allowedBlingInvoiceIds  Json?
+  allowedAccessKeys       Json?
+  preflightSnapshot       Json?
+  finalReport             Json?
+  lastError               String?
+  createdAt               DateTime           @default(now())
+  updatedAt               DateTime           @updatedAt
+  account                 IntegrationAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  steps                   PilotRunStep[]
+
+  @@index([accountId])
+  @@index([status])
+  @@index([mode])
+  @@index([createdAt])
+}
+
+model PilotRunStep {
+  id                         String             @id @default(uuid())
+  pilotRunId                 String
+  stepKey                    String
+  status                     PilotRunStepStatus @default(PENDING)
+  stepOrder                  Int
+  title                      String
+  description                String
+  requiresConfirmation       Boolean            @default(false)
+  requiresManualVerification Boolean            @default(false)
+  startedAt                  DateTime?
+  finishedAt                 DateTime?
+  lastError                  String?
+  result                     Json?
+  dryRunResult               Json?
+  createdAt                  DateTime           @default(now())
+  updatedAt                  DateTime           @updatedAt
+  pilotRun                   PilotRun           @relation(fields: [pilotRunId], references: [id], onDelete: Cascade)
+
+  @@unique([pilotRunId, stepKey])
+  @@index([status])
+  @@index([stepKey])
+}
+
+model FirstRealOrderWizardSession {
+  id               String                     @id @default(uuid())
+  accountId        String
+  accountSlug      String?
+  magazordOrderId  String
+  pilotRunId       String?
+  status           FirstRealOrderWizardStatus @default(CREATED)
+  mode             FirstRealOrderWizardMode   @default(ASSISTED_DRY_RUN)
+  allowedSkus      Json?
+  detectedSkus     Json?
+  checklist        Json?
+  lastPreviewAt    DateTime?
+  preparedAt       DateTime?
+  dryRunAt         DateTime?
+  promotedAt       DateTime?
+  realExecutedAt   DateTime?
+  manualVerifiedAt DateTime?
+  finalReport      Json?
+  blockers         Json?
+  warnings         Json?
+  createdAt        DateTime                   @default(now())
+  updatedAt        DateTime                   @updatedAt
+  account          IntegrationAccount         @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@index([accountId])
+  @@index([pilotRunId])
+  @@index([magazordOrderId])
+  @@index([status])
+  @@index([mode])
+  @@index([createdAt])
+}
+
+model ProductMapping {
+  id                 String                    @id @default(uuid())
+  accountId          String
+  blingProductId     String?
+  magazordProductId  String?
+  sku                String
+  productType        ProductType               @default(UNKNOWN)
+  syncStatus         SyncStatus                @default(PENDING)
+  lastSyncedAt       DateTime?
+  lastError          String?
+  sourceHash         String?
+  targetHash         String?
+  rawBlingPayload    Json?
+  rawMagazordPayload Json?
+  createdAt          DateTime                  @default(now())
+  updatedAt          DateTime                  @updatedAt
+  account            IntegrationAccount        @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  variationMappings  ProductVariationMapping[]
+  imageMappings      ProductImageMapping[]
+
+  @@unique([accountId, sku])
+  @@index([accountId, blingProductId])
+  @@index([accountId, magazordProductId])
+  @@index([syncStatus])
+}
+
+model ProductVariationMapping {
+  id                  String                @id @default(uuid())
+  accountId           String
+  productMappingId    String
+  parentSku           String
+  variationSku        String
+  blingVariationId    String?
+  magazordVariationId String?
+  attributes          Json?
+  syncStatus          SyncStatus            @default(PENDING)
+  lastSyncedAt        DateTime?
+  lastError           String?
+  sourceHash          String?
+  targetHash          String?
+  rawBlingPayload     Json?
+  rawMagazordPayload  Json?
+  createdAt           DateTime              @default(now())
+  updatedAt           DateTime              @updatedAt
+  account             IntegrationAccount    @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  productMapping      ProductMapping        @relation(fields: [productMappingId], references: [id], onDelete: Cascade)
+  imageMappings       ProductImageMapping[]
+
+  @@unique([accountId, variationSku])
+  @@index([productMappingId])
+  @@index([syncStatus])
+}
+
+model ProductImageMapping {
+  id                  String                   @id @default(uuid())
+  accountId           String
+  productMappingId    String
+  variationMappingId  String?
+  blingImageId        String?
+  magazordImageId     String?
+  sourceUrl           String
+  normalizedSourceUrl String
+  sourceHash          String?
+  targetHash          String?
+  position            Int
+  isPrimary           Boolean                  @default(false)
+  altText             String?
+  mimeType            String?
+  fileExtension       String?
+  width               Int?
+  height              Int?
+  sizeBytes           Int?
+  syncStatus          SyncStatus               @default(PENDING)
+  lastSyncedAt        DateTime?
+  lastError           String?
+  rawBlingPayload     Json?
+  rawMagazordPayload  Json?
+  createdAt           DateTime                 @default(now())
+  updatedAt           DateTime                 @updatedAt
+  account             IntegrationAccount       @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  productMapping      ProductMapping           @relation(fields: [productMappingId], references: [id], onDelete: Cascade)
+  variationMapping    ProductVariationMapping? @relation(fields: [variationMappingId], references: [id], onDelete: SetNull)
+
+  @@unique([accountId, productMappingId, normalizedSourceUrl])
+  @@index([accountId])
+  @@index([productMappingId])
+  @@index([variationMappingId])
+  @@index([blingImageId])
+  @@index([magazordImageId])
+  @@index([syncStatus])
+  @@index([position])
+}
+
+model CategoryMapping {
+  id                       String                     @id @default(uuid())
+  accountId                String
+  blingCategoryId          String?
+  magazordCategoryId       String?
+  parentBlingCategoryId    String?
+  parentMagazordCategoryId String?
+  name                     String
+  path                     String?
+  normalizedName           String
+  normalizedPath           String?
+  syncStatus               SyncStatus                 @default(PENDING)
+  lastSyncedAt             DateTime?
+  lastError                String?
+  sourceHash               String?
+  targetHash               String?
+  rawBlingPayload          Json?
+  rawMagazordPayload       Json?
+  createdAt                DateTime                   @default(now())
+  updatedAt                DateTime                   @updatedAt
+  account                  IntegrationAccount         @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  attributeMappings        CategoryAttributeMapping[]
+
+  @@unique([accountId, blingCategoryId])
+  @@unique([accountId, magazordCategoryId])
+  @@unique([accountId, normalizedPath])
+  @@index([accountId, normalizedName])
+  @@index([syncStatus])
+}
+
+model BrandMapping {
+  id                 String             @id @default(uuid())
+  accountId          String
+  blingBrandId       String?
+  magazordBrandId    String?
+  name               String
+  normalizedName     String
+  syncStatus         SyncStatus         @default(PENDING)
+  lastSyncedAt       DateTime?
+  lastError          String?
+  sourceHash         String?
+  targetHash         String?
+  rawBlingPayload    Json?
+  rawMagazordPayload Json?
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+  account            IntegrationAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@unique([accountId, normalizedName])
+  @@index([accountId, blingBrandId])
+  @@index([accountId, magazordBrandId])
+  @@index([syncStatus])
+}
+
+model AttributeMapping {
+  id                        String                     @id @default(uuid())
+  accountId                 String
+  blingAttributeId          String?
+  magazordAttributeId       String?
+  name                      String
+  normalizedName            String
+  type                      AttributeType              @default(UNKNOWN)
+  values                    Json?
+  syncStatus                SyncStatus                 @default(PENDING)
+  lastSyncedAt              DateTime?
+  lastError                 String?
+  sourceHash                String?
+  targetHash                String?
+  rawBlingPayload           Json?
+  rawMagazordPayload        Json?
+  createdAt                 DateTime                   @default(now())
+  updatedAt                 DateTime                   @updatedAt
+  account                   IntegrationAccount         @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  categoryAttributeMappings CategoryAttributeMapping[]
+
+  @@unique([accountId, normalizedName])
+  @@index([accountId, blingAttributeId])
+  @@index([accountId, magazordAttributeId])
+  @@index([syncStatus])
+}
+
+model CategoryAttributeMapping {
+  id                 String             @id @default(uuid())
+  accountId          String
+  categoryMappingId  String
+  attributeMappingId String
+  required           Boolean            @default(false)
+  position           Int?
+  rawPayload         Json?
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+  account            IntegrationAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  categoryMapping    CategoryMapping    @relation(fields: [categoryMappingId], references: [id], onDelete: Cascade)
+  attributeMapping   AttributeMapping   @relation(fields: [attributeMappingId], references: [id], onDelete: Cascade)
+
+  @@unique([categoryMappingId, attributeMappingId])
+  @@index([accountId])
+  @@index([categoryMappingId])
+  @@index([attributeMappingId])
+}
+
+model PriceSyncHistory {
+  id                  String             @id @default(uuid())
+  accountId           String
+  sku                 String
+  productMappingId    String?
+  variationMappingId  String?
+  oldPrice            Decimal?           @db.Decimal(18, 4)
+  newPrice            Decimal            @db.Decimal(18, 4)
+  oldPromotionalPrice Decimal?           @db.Decimal(18, 4)
+  newPromotionalPrice Decimal?           @db.Decimal(18, 4)
+  oldCostPrice        Decimal?           @db.Decimal(18, 4)
+  newCostPrice        Decimal?           @db.Decimal(18, 4)
+  currency            String             @default("BRL")
+  status              SyncStatus         @default(PENDING)
+  action              String?
+  sourceHash          String?
+  targetHash          String?
+  rawPayload          Json?
+  requestId           String?
+  error               String?
+  createdAt           DateTime           @default(now())
+  account             IntegrationAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@index([accountId, sku])
+  @@index([productMappingId])
+  @@index([variationMappingId])
+  @@index([sourceHash])
+  @@index([targetHash])
+  @@index([createdAt])
+}
+
+model StockSyncHistory {
+  id                 String             @id @default(uuid())
+  accountId          String
+  sku                String
+  productMappingId   String?
+  variationMappingId String?
+  oldStock           Decimal?           @db.Decimal(18, 4)
+  newStock           Decimal            @db.Decimal(18, 4)
+  reservedStock      Decimal?           @db.Decimal(18, 4)
+  availableStock     Decimal?           @db.Decimal(18, 4)
+  warehouseId        String?
+  warehouseName      String?
+  status             SyncStatus         @default(PENDING)
+  action             String?
+  sourceHash         String?
+  targetHash         String?
+  rawPayload         Json?
+  requestId          String?
+  error              String?
+  createdAt          DateTime           @default(now())
+  account            IntegrationAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@index([accountId, sku])
+  @@index([productMappingId])
+  @@index([variationMappingId])
+  @@index([warehouseId])
+  @@index([sourceHash])
+  @@index([targetHash])
+  @@index([createdAt])
+}
+
+model OrderMapping {
+  id                  String              @id @default(uuid())
+  accountId           String
+  magazordOrderId     String
+  magazordOrderNumber String?
+  blingOrderId        String?
+  blingOrderNumber    String?
+  status              OrderSyncStatus     @default(NEW)
+  syncStatus          SyncStatus          @default(PENDING)
+  customerDocument    String?
+  customerName        String?
+  customerEmail       String?
+  totalAmount         Decimal?            @db.Decimal(18, 4)
+  sourceHash          String?
+  targetHash          String?
+  importedAt          DateTime?
+  lastSyncedAt        DateTime?
+  lastError           String?
+  idempotencyKey      String
+  rawMagazordOrder    Json?
+  rawBlingResponse    Json?
+  createdAt           DateTime            @default(now())
+  updatedAt           DateTime            @updatedAt
+  account             IntegrationAccount  @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  items               OrderItemMapping[]
+  invoices            InvoiceMapping[]
+  cancellationEvents  CancellationEvent[]
+
+  @@unique([accountId, magazordOrderId])
+  @@unique([accountId, idempotencyKey])
+  @@index([accountId, blingOrderId])
+  @@index([status])
+  @@index([syncStatus])
+  @@index([sourceHash])
+  @@index([targetHash])
+}
+
+model OrderItemMapping {
+  id                 String       @id @default(uuid())
+  accountId          String?
+  orderMappingId     String
+  externalItemId     String?
+  sku                String
+  productMappingId   String?
+  variationMappingId String?
+  name               String?
+  position           Int          @default(0)
+  blingProductId     String?
+  magazordItemId     String?
+  quantity           Decimal      @db.Decimal(18, 4)
+  unitPrice          Decimal      @db.Decimal(18, 4)
+  discount           Decimal?     @db.Decimal(18, 4)
+  total              Decimal      @db.Decimal(18, 4)
+  rawPayload         Json?
+  createdAt          DateTime     @default(now())
+  updatedAt          DateTime     @updatedAt
+  orderMapping       OrderMapping @relation(fields: [orderMappingId], references: [id], onDelete: Cascade)
+
+  @@unique([orderMappingId, externalItemId])
+  @@index([orderMappingId])
+  @@index([sku])
+  @@index([accountId])
+  @@index([externalItemId])
+  @@index([productMappingId])
+  @@index([variationMappingId])
+}
+
+model OrderSubMapping {
+  id                      String                @id @default(uuid())
+  sourceMagazordAccountId String
+  targetBlingAccountId    String?
+  targetBlingAccountSlug  String
+  magazordOrderId         String
+  magazordOrderNumber     String?
+  depositId               String
+  depositName             String?
+  numeroLoja              String
+  blingOrderId            String?
+  blingOrderNumber        String?
+  status                  OrderSubMappingStatus @default(PENDING)
+  totalProdutos           Decimal?              @db.Decimal(18, 4)
+  totalFrete              Decimal?              @db.Decimal(18, 4)
+  totalVenda              Decimal?              @db.Decimal(18, 4)
+  itemSkus                Json?
+  itemCount               Int?
+  rawSplitPreview         Json?
+  lastSyncedAt            DateTime?
+  createdAt               DateTime              @default(now())
+  updatedAt               DateTime              @updatedAt
+  sourceMagazordAccount   IntegrationAccount    @relation("OrderSubMappingSourceAccount", fields: [sourceMagazordAccountId], references: [id], onDelete: Cascade)
+
+  @@unique([sourceMagazordAccountId, magazordOrderId, depositId, targetBlingAccountSlug])
+  @@unique([targetBlingAccountSlug, numeroLoja])
+  @@index([sourceMagazordAccountId, magazordOrderId])
+  @@index([targetBlingAccountId])
+  @@index([targetBlingAccountSlug])
+  @@index([depositId])
+  @@index([status])
+  @@index([blingOrderId])
+}
+
+model InvoiceMapping {
+  id                  String              @id @default(uuid())
+  accountId           String
+  orderMappingId      String?
+  blingInvoiceId      String?
+  magazordInvoiceId   String?
+  blingOrderId        String?
+  magazordOrderId     String?
+  invoiceNumber       String?
+  invoiceSeries       String?
+  accessKey           String?
+  xml                 String?
+  xmlHash             String?
+  status              InvoiceStatus       @default(WAITING)
+  fiscalStatus        String?
+  issueDate           DateTime?
+  authorizedAt        DateTime?
+  canceledAt          DateTime?
+  issuedAt            DateTime?
+  totalAmount         Decimal?            @db.Decimal(18, 4)
+  sourceHash          String?
+  targetHash          String?
+  syncedToMagazordAt  DateTime?
+  lastSyncedAt        DateTime?
+  lastError           String?
+  rawBlingPayload     Json?
+  rawMagazordResponse Json?
+  createdAt           DateTime            @default(now())
+  updatedAt           DateTime            @updatedAt
+  account             IntegrationAccount  @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  orderMapping        OrderMapping?       @relation(fields: [orderMappingId], references: [id], onDelete: SetNull)
+  cancellationEvents  CancellationEvent[]
+
+  @@unique([accountId, accessKey])
+  @@unique([accountId, blingInvoiceId])
+  @@index([orderMappingId])
+  @@index([accountId, blingOrderId])
+  @@index([status])
+  @@index([xmlHash])
+  @@index([sourceHash])
+  @@index([targetHash])
+}
+
+model CancellationEvent {
+  id                  String                @id @default(uuid())
+  accountId           String
+  orderMappingId      String?
+  invoiceMappingId    String?
+  source              CancellationSource
+  eventType           CancellationEventType @default(UNKNOWN)
+  externalEventId     String?
+  blingInvoiceId      String?
+  magazordInvoiceId   String?
+  accessKey           String?
+  reason              String?
+  fiscalStatus        String?
+  eventDate           DateTime?
+  status              SyncStatus            @default(PENDING)
+  syncStatus          SyncStatus            @default(PENDING)
+  rawPayload          Json?
+  sourceHash          String?
+  targetHash          String?
+  rawMagazordResponse Json?
+  lastSyncedAt        DateTime?
+  lastError           String?
+  createdAt           DateTime              @default(now())
+  updatedAt           DateTime              @updatedAt
+  account             IntegrationAccount    @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  orderMapping        OrderMapping?         @relation(fields: [orderMappingId], references: [id], onDelete: SetNull)
+  invoiceMapping      InvoiceMapping?       @relation(fields: [invoiceMappingId], references: [id], onDelete: SetNull)
+
+  @@unique([accountId, eventType, accessKey])
+  @@unique([accountId, externalEventId])
+  @@unique([accountId, blingInvoiceId, eventType])
+  @@index([accountId])
+  @@index([orderMappingId])
+  @@index([invoiceMappingId])
+  @@index([accessKey])
+  @@index([eventType])
+  @@index([syncStatus])
+  @@index([sourceHash])
+  @@index([targetHash])
+}
+
+model SyncLog {
+  id              String              @id @default(uuid())
+  accountId       String?
+  entity          String
+  entityId        String?
+  action          String
+  direction       SyncDirection
+  status          SyncLogStatus
+  message         String
+  requestPayload  Json?
+  responsePayload Json?
+  errorCode       String?
+  errorStack      String?
+  retryable       Boolean?
+  requestId       String?
+  createdAt       DateTime            @default(now())
+  account         IntegrationAccount? @relation(fields: [accountId], references: [id], onDelete: SetNull)
+
+  @@index([accountId])
+  @@index([entity, entityId])
+  @@index([status])
+  @@index([action])
+  @@index([createdAt])
+}
+
+model JobAttempt {
+  id            String              @id @default(uuid())
+  accountId     String?
+  jobName       String
+  queueName     String
+  entity        String
+  entityId      String?
+  status        JobAttemptStatus    @default(PENDING)
+  attemptNumber Int
+  maxAttempts   Int
+  nextRetryAt   DateTime?
+  lastError     String?
+  payload       Json?
+  createdAt     DateTime            @default(now())
+  updatedAt     DateTime            @updatedAt
+  account       IntegrationAccount? @relation(fields: [accountId], references: [id], onDelete: SetNull)
+
+  @@index([accountId])
+  @@index([jobName])
+  @@index([status])
+  @@index([nextRetryAt])
+  @@index([entity, entityId])
+}
+
+model IdempotencyKey {
+  id          String             @id @default(uuid())
+  accountId   String
+  key         String
+  scope       String
+  entity      String
+  entityId    String?
+  status      IdempotencyStatus  @default(LOCKED)
+  lockedAt    DateTime?
+  completedAt DateTime?
+  expiresAt   DateTime?
+  metadata    Json?
+  createdAt   DateTime           @default(now())
+  updatedAt   DateTime           @updatedAt
+  account     IntegrationAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@unique([accountId, scope, key])
+  @@index([status])
+  @@index([expiresAt])
+}
+
+model SystemEvent {
+  id        String   @id @default(uuid())
+  type      String
+  message   String
+  metadata  Json?
+  createdAt DateTime @default(now())
+
+  @@index([type])
+  @@index([createdAt])
+}
+
+model PollingCursor {
+  id                    String              @id @default(uuid())
+  accountId             String
+  source                PollingSource
+  resource              PollingResource
+  cursorValue           String?
+  lastSuccessfulRunAt   DateTime?
+  lastAttemptedRunAt    DateTime?
+  lastFetchedUpdatedAt  DateTime?
+  lastFetchedExternalId String?
+  status                PollingCursorStatus @default(IDLE)
+  lastError             String?
+  metadata              Json?
+  createdAt             DateTime            @default(now())
+  updatedAt             DateTime            @updatedAt
+  account               IntegrationAccount  @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@unique([accountId, source, resource])
+  @@index([accountId])
+  @@index([source, resource])
+  @@index([status])
+}
+
+model PollingRun {
+  id            String             @id @default(uuid())
+  accountId     String
+  source        PollingSource
+  resource      PollingResource
+  status        PollingRunStatus   @default(RUNNING)
+  mode          PollingRunMode
+  startedAt     DateTime           @default(now())
+  finishedAt    DateTime?
+  windowStart   DateTime?
+  windowEnd     DateTime?
+  cursorBefore  String?
+  cursorAfter   String?
+  fetchedCount  Int                @default(0)
+  enqueuedCount Int                @default(0)
+  skippedCount  Int                @default(0)
+  failedCount   Int                @default(0)
+  pageCount     Int                @default(0)
+  limit         Int?
+  error         String?
+  metadata      Json?
+  createdAt     DateTime           @default(now())
+  updatedAt     DateTime           @updatedAt
+  account       IntegrationAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@index([accountId])
+  @@index([source, resource])
+  @@index([status])
+  @@index([mode])
+  @@index([startedAt])
+}

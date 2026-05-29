@@ -1,0 +1,1310 @@
+
+
+===== FILE: src/real-controlled-enablement/services/real-controlled-execution.service.ts =====
+
+import { Injectable } from '@nestjs/common';
+import { PilotRunStatus } from '@prisma/client';
+import { AppConfigService } from '../../config/app-config.service';
+import { DatabaseService } from '../../database/database.service';
+import { SyncLogService } from '../../domain/sync/sync-log.service';
+import { RealPilotService } from '../../real-pilot/services/real-pilot.service';
+import { RealPilotStepKey } from '../../real-pilot/real-pilot.types';
+import {
+  RealControlledAlreadyExecutedError,
+  RealControlledDisabledError,
+  RealControlledGuardBlockedError,
+  RealControlledRunNotFoundError,
+} from '../real-controlled.errors';
+import {
+  RealControlledExecutionInput,
+  RealControlledFreezeInput,
+} from '../real-controlled.schemas';
+import { RealControlledChecklistService } from './real-controlled-checklist.service';
+import { RealControlledSafetyService } from './real-controlled-safety.service';
+
+@Injectable()
+export class RealControlledExecutionService {
+  constructor(
+    private readonly config: AppConfigService,
+    private readonly db: DatabaseService,
+    private readonly pilot: RealPilotService,
+    private readonly checklist: RealControlledChecklistService,
+    private readonly safety: RealControlledSafetyService,
+    private readonly syncLogs: SyncLogService,
+  ) {}
+
+  async executeRealStep(
+    pilotRunId: string,
+    stepKey: RealPilotStepKey,
+    input: RealControlledExecutionInput,
+  ) {
+    this.safety.assertRealStepAllowed(stepKey);
+    this.assertEnabled();
+    this.safety.assertConfirmation({ confirmationPhrase: input.confirmationPhrase });
+    const run = await this.getRun(pilotRunId);
+    this.safety.assertSingleEntityLimits(run, stepKey);
+    const checklist = await this.assertChecklistReady(pilotRunId);
+    if (stepKey === 'REAL_SYNC_ORDER_TO_BLING' && !hasOrderDryRunReference(run.steps)) {
+      this.assertChecklistDryRunCompleted(checklist);
+    } else {
+      this.safety.assertDryRunReference(run.steps, stepKey);
+    }
+    this.safety.assertCategoryFeatureFlag(stepKey);
+    const step = run.steps.find((item) => item.stepKey === stepKey);
+    if (step?.status === 'PASSED') throw new RealControlledAlreadyExecutedError(stepKey);
+    const result = await this.pilot.executeStep(pilotRunId, stepKey, {
+      confirmRealPilot: true,
+      confirmationPhrase: 'I_UNDERSTAND_THIS_IS_A_REAL_PILOT',
+      force: input.force,
+    });
+    await this.syncLogs.logInfo({
+      accountId: run.accountId,
+      entity: 'RealControlled',
+      entityId: pilotRunId,
+      action: 'real_controlled_step_executed',
+      direction: 'INTERNAL',
+      message: `Real controlled step ${stepKey} executed.`,
+    });
+    return this.safety.sanitizeOutput(result);
+  }
+
+  async freeze(pilotRunId: string, input: RealControlledFreezeInput) {
+    const run = await this.getRun(pilotRunId);
+    await this.db.pilotRun.update({
+      where: { id: pilotRunId },
+      data: { status: 'PAUSED', lastError: `Paused by operator: ${input.reason}` },
+    });
+    await this.syncLogs.logInfo({
+      accountId: run.accountId,
+      entity: 'RealControlled',
+      entityId: pilotRunId,
+      action: 'real_controlled_frozen',
+      direction: 'INTERNAL',
+      message: 'Real controlled PilotRun paused.',
+    });
+    return this.safety.sanitizeOutput({ pilotRunId, status: 'PAUSED', reason: input.reason });
+  }
+
+  async abort(pilotRunId: string, input: { reason: string }) {
+    return this.safety.sanitizeOutput(await this.pilot.abortPilotRun(pilotRunId, input));
+  }
+
+  private assertEnabled(): void {
+    if (!this.config.realControlledEnabled) throw new RealControlledDisabledError();
+  }
+
+  private async getRun(pilotRunId: string) {
+    const run = await this.db.pilotRun.findUnique({
+      where: { id: pilotRunId },
+      include: { steps: { orderBy: { stepOrder: 'asc' } }, account: true },
+    });
+    if (!run) throw new RealControlledRunNotFoundError();
+    if (run.status === ('ABORTED' satisfies PilotRunStatus))
+      throw new RealControlledRunNotFoundError();
+    return run;
+  }
+
+  private async assertChecklistReady(pilotRunId: string): Promise<{
+    ready?: boolean;
+    blockers?: string[];
+    checks?: { id: string; passed: boolean }[];
+  }> {
+    const checklist = (await this.checklist.getChecklist(pilotRunId)) as {
+      ready?: boolean;
+      blockers?: string[];
+      checks?: { id: string; passed: boolean }[];
+    };
+    const blockers = checklist.blockers ?? [];
+    if (checklist.ready !== true || blockers.length > 0) {
+      throw new RealControlledGuardBlockedError(blockers);
+    }
+    return checklist;
+  }
+
+  private assertChecklistDryRunCompleted(checklist: {
+    checks?: { id: string; passed: boolean }[];
+  }): void {
+    const dryRunCompleted = checklist.checks?.some(
+      (check) => check.id === 'DRY_RUN_COMPLETED' && check.passed,
+    );
+    if (!dryRunCompleted) this.safety.assertDryRunReference([], 'REAL_SYNC_ORDER_TO_BLING');
+  }
+}
+
+function hasOrderDryRunReference(steps: { stepKey: string; status: string }[]): boolean {
+  return steps.some(
+    (step) => step.stepKey === 'DRY_RUN_ORDER_TO_BLING' && step.status === 'PASSED',
+  );
+}
+
+
+===== FILE: src/real-controlled-enablement/services/real-controlled-checklist.service.ts =====
+
+import { Injectable } from '@nestjs/common';
+import { DatabaseService } from '../../database/database.service';
+import { BlingAuthService } from '../../integrations/bling/auth/bling-auth.service';
+import { MagazordAuthService } from '../../integrations/magazord/auth/magazord-auth.service';
+import { AlertObservabilityService } from '../../observability/services/alert-observability.service';
+import { BackupReadinessService } from '../../production-readiness/services/backup-readiness.service';
+import { ProductionReadinessReportService } from '../../production-readiness/services/production-readiness-report.service';
+import { ReconciliationReportService } from '../../reconciliation/services/reconciliation-report.service';
+import { RealPilotStepService } from '../../real-pilot/services/real-pilot-step.service';
+import { RealControlledRunNotFoundError } from '../real-controlled.errors';
+import {
+  REAL_CONTROLLED_DRY_RUN_BY_REAL_STEP,
+  REAL_CONTROLLED_REAL_STEPS,
+} from '../real-controlled.types';
+import { isProductionReadinessAcceptable } from './real-controlled-readiness.rules';
+import { RealControlledSafetyService } from './real-controlled-safety.service';
+
+@Injectable()
+export class RealControlledChecklistService {
+  constructor(
+    private readonly db: DatabaseService,
+    private readonly blingAuth: BlingAuthService,
+    private readonly magazordAuth: MagazordAuthService,
+    private readonly backups: BackupReadinessService,
+    private readonly production: ProductionReadinessReportService,
+    private readonly observability: AlertObservabilityService,
+    private readonly reconciliation: ReconciliationReportService,
+    private readonly steps: RealPilotStepService,
+    private readonly safety: RealControlledSafetyService,
+  ) {}
+
+  async getChecklist(pilotRunId: string) {
+    const run = await this.db.pilotRun.findUnique({
+      where: { id: pilotRunId },
+      include: { steps: { orderBy: { stepOrder: 'asc' } }, account: true },
+    });
+    if (!run) throw new RealControlledRunNotFoundError();
+    const [bling, magazord, backup, production, alerts, reconciliation] = await Promise.all([
+      this.safe(() => this.blingAuth.getAuthStatus(run.accountId)),
+      this.safe(() => this.magazordAuth.validateMagazordReadiness(run.accountId)),
+      this.safe(() => this.backups.getStatus()),
+      this.safe(() => this.production.getReport()),
+      this.safe(() => this.observability.getAlerts(run.accountId)),
+      this.safe(() => this.reconciliation.getAccountReport(run.accountId)),
+    ]);
+    const dryRunSource = await this.resolveDryRunSource(run);
+    const requiredDryRunSteps = this.requiredDryRunSteps(run);
+    const dryRunsPassed = requiredDryRunSteps.every((stepKey) =>
+      (dryRunSource?.steps ?? []).some(
+        (step) => step.stepKey === stepKey && step.status === 'PASSED',
+      ),
+    );
+    const checks = [
+      check(
+        'DRY_RUN_SOURCE_FOUND',
+        'Dry-run source PilotRun is available',
+        dryRunSource != null,
+        run.mode === 'REAL_CONTROLLED',
+      ),
+      check('DRY_RUN_COMPLETED', 'Required dry-run steps passed', dryRunsPassed),
+      check('PREFLIGHT_PASSED', 'Preflight snapshot exists', run.preflightSnapshot != null, false),
+      check('BACKUP_RECENT', 'Recent backup available', hasRecentBackup(backup)),
+      check('ACCOUNT_ACTIVE', 'Account is active', run.account.active),
+      check(
+        'SINGLE_ENTITY_LIMITS',
+        'PilotRun respects single-entity limits',
+        this.singleLimits(run),
+      ),
+      check('BLING_OAUTH_READY', 'Bling OAuth is ready', isBlingReady(bling)),
+      check('MAGAZORD_READY', 'Magazord local readiness is ready', isMagazordReady(magazord)),
+      check(
+        'PRODUCTION_READINESS_OK',
+        'Production readiness has no criticals',
+        isProductionReadinessAcceptable(production),
+      ),
+      check('OBSERVABILITY_OK', 'Observability has no critical alerts', noCriticalAlerts(alerts)),
+      check('RECONCILIATION_OK', 'Reconciliation has no criticals', noCriticals(reconciliation)),
+      check(
+        'REAL_PILOT_ENABLED_REVIEWED',
+        'REAL_PILOT_ENABLED must be reviewed manually',
+        false,
+        false,
+      ),
+      check('CONFIRMATION_REQUIRED', 'Confirmation phrase is required', true),
+    ];
+    const blockers = checks
+      .filter((item) => !item.passed && item.severity === 'CRITICAL')
+      .map((item) => item.id);
+    return this.safety.sanitizeOutput({
+      pilotRunId,
+      currentMode: run.mode,
+      dryRunSourcePilotRunId: dryRunSource?.id,
+      accountId: run.accountId,
+      accountSlug: run.accountSlug ?? run.account.slug,
+      checks,
+      eligibleRealSteps: REAL_CONTROLLED_REAL_STEPS.map((stepKey) => ({
+        stepKey,
+        dryRunStepKey: REAL_CONTROLLED_DRY_RUN_BY_REAL_STEP[stepKey],
+        blockedByDefault: true,
+        definition: this.steps.getDefinition(stepKey),
+      })),
+      blockers,
+      warnings: ['Category real-sync flags are intentionally blocked by default.'],
+      ready: blockers.length === 0,
+    });
+  }
+
+  private singleLimits(run: {
+    allowedSkus: unknown;
+    allowedMagazordOrderIds: unknown;
+    allowedBlingInvoiceIds: unknown;
+    allowedAccessKeys: unknown;
+  }): boolean {
+    return (
+      length(run.allowedSkus) <= this.safety.maxSkus() &&
+      length(run.allowedMagazordOrderIds) <= this.safety.maxOrders() &&
+      length(run.allowedBlingInvoiceIds) <= this.safety.maxInvoices() &&
+      length(run.allowedAccessKeys) <= this.safety.maxFiscalEvents()
+    );
+  }
+
+  private requiredDryRunSteps(run: {
+    allowedSkus: unknown;
+    allowedMagazordOrderIds: unknown;
+    allowedBlingInvoiceIds: unknown;
+    allowedAccessKeys: unknown;
+  }): string[] {
+    if (length(run.allowedMagazordOrderIds) > 0) {
+      return [REAL_CONTROLLED_DRY_RUN_BY_REAL_STEP.REAL_SYNC_ORDER_TO_BLING];
+    }
+    if (length(run.allowedBlingInvoiceIds) > 0) {
+      return [REAL_CONTROLLED_DRY_RUN_BY_REAL_STEP.REAL_SYNC_INVOICE_TO_MAGAZORD];
+    }
+    if (length(run.allowedAccessKeys) > 0) {
+      return [REAL_CONTROLLED_DRY_RUN_BY_REAL_STEP.OPTIONAL_FISCAL_EVENT_REAL_SYNC];
+    }
+    if (length(run.allowedSkus) > 0) {
+      return [REAL_CONTROLLED_DRY_RUN_BY_REAL_STEP.REAL_SYNC_CATALOG];
+    }
+    return [];
+  }
+
+  private async safe<T>(fn: () => Promise<T>): Promise<T | { error: string }> {
+    try {
+      return await fn();
+    } catch (error) {
+      return { error: error instanceof Error ? error.message : 'unknown error' };
+    }
+  }
+
+  private async resolveDryRunSource(run: {
+    id: string;
+    mode: string;
+    preflightSnapshot: unknown;
+    steps: { stepKey: string; status: string }[];
+  }): Promise<{
+    id: string;
+    steps: { stepKey: string; status: string }[];
+  } | null> {
+    if (run.mode === 'DRY_RUN_ONLY') return { id: run.id, steps: run.steps };
+    if (run.mode !== 'REAL_CONTROLLED') return null;
+    const sourcePilotRunId = sourceDryRunPilotRunId(run.preflightSnapshot);
+    if (!sourcePilotRunId) return null;
+    const source = await this.db.pilotRun.findUnique({
+      where: { id: sourcePilotRunId },
+      include: { steps: { orderBy: { stepOrder: 'asc' } } },
+    });
+    return source ? { id: source.id, steps: source.steps } : null;
+  }
+}
+
+function check(id: string, label: string, passed: boolean, critical = true) {
+  return {
+    id,
+    label,
+    passed,
+    severity: passed ? ('INFO' as const) : critical ? ('CRITICAL' as const) : ('WARNING' as const),
+    blocker: passed || !critical ? undefined : id,
+  };
+}
+
+function length(value: unknown): number {
+  return Array.isArray(value) ? value.length : 0;
+}
+
+function hasRecentBackup(value: unknown): boolean {
+  const typed = value as { lastBackupAgeHours?: number | null; blockers?: string[] };
+  return typeof typed.lastBackupAgeHours === 'number' && (typed.blockers ?? []).length === 0;
+}
+
+function isBlingReady(value: unknown): boolean {
+  return (value as { authorized?: boolean; hasAccessToken?: boolean }).authorized === true;
+}
+
+function isMagazordReady(value: unknown): boolean {
+  const typed = value as { ready?: boolean; missing?: string[] };
+  return typed.ready === true || (Array.isArray(typed.missing) && typed.missing.length === 0);
+}
+
+function noCriticals(value: unknown): boolean {
+  const typed = value as {
+    summary?: { critical?: number; fail?: number };
+    overallStatus?: string;
+    blockers?: string[];
+  };
+  return (
+    typed.summary != null &&
+    (typed.summary.critical ?? 0) === 0 &&
+    (typed.summary.fail ?? 0) === 0 &&
+    (typed.blockers ?? []).length === 0 &&
+    typed.overallStatus !== 'NOT_READY'
+  );
+}
+
+function noCriticalAlerts(value: unknown): boolean {
+  if (!Array.isArray(value)) return false;
+  return !value.some((alert) => (alert as { severity?: string }).severity === 'CRITICAL');
+}
+
+function sourceDryRunPilotRunId(value: unknown): string | null {
+  if (value == null || typeof value !== 'object' || Array.isArray(value)) return null;
+  const typed = value as { sourceDryRunPilotRunId?: unknown };
+  return typeof typed.sourceDryRunPilotRunId === 'string' && typed.sourceDryRunPilotRunId.length > 0
+    ? typed.sourceDryRunPilotRunId
+    : null;
+}
+
+
+===== FILE: src/real-controlled-enablement/real-controlled-readiness.rules.ts =====
+
+MISSING FILE
+
+
+===== FILE: src/real-pilot/services/real-pilot.service.ts =====
+
+import { Injectable } from '@nestjs/common';
+import { PilotRunStatus, PilotRunStepStatus, Prisma } from '@prisma/client';
+import { DatabaseService } from '../../database/database.service';
+import { InvoiceMagazordSyncService } from '../../domain/invoices/invoice-magazord-sync.service';
+import { SyncLogService } from '../../domain/sync/sync-log.service';
+import { BlingHomologationService } from '../../integrations/bling/homologation/bling-homologation.service';
+import { ReconciliationReportService } from '../../reconciliation/services/reconciliation-report.service';
+import {
+  RealPilotAlreadyAbortedError,
+  RealPilotAlreadyCompletedError,
+  RealPilotActionNotAllowedError,
+  RealPilotGuardBlockedError,
+  RealPilotRunNotFoundError,
+  RealPilotStepNotFoundError,
+  RealPilotStepOutOfOrderError,
+  RealPilotUnsafePayloadError,
+} from '../real-pilot.errors';
+import {
+  CreatePilotRunInput,
+  PilotAbortInput,
+  PilotManualVerifyInput,
+  PilotStepConfirmationInput,
+} from '../real-pilot.schemas';
+import { RealPilotStepKey } from '../real-pilot.types';
+import { RealPilotGuardService } from './real-pilot-guard.service';
+import { RealPilotPreflightService } from './real-pilot-preflight.service';
+import { RealPilotReportService } from './real-pilot-report.service';
+import {
+  assertSafePilotText,
+  safeErrorMessage,
+  sanitizePilotData,
+} from './real-pilot-safety.service';
+import { RealPilotStepService } from './real-pilot-step.service';
+
+type PilotRunWithSteps = Prisma.PilotRunGetPayload<{
+  include: { steps: true; account: true };
+}>;
+
+@Injectable()
+export class RealPilotService {
+  constructor(
+    private readonly db: DatabaseService,
+    private readonly steps: RealPilotStepService,
+    private readonly guard: RealPilotGuardService,
+    private readonly preflight: RealPilotPreflightService,
+    private readonly report: RealPilotReportService,
+    private readonly blingHomologation: BlingHomologationService,
+    private readonly invoiceSync: InvoiceMagazordSyncService,
+    private readonly reconciliation: ReconciliationReportService,
+    private readonly syncLogs: SyncLogService,
+  ) {}
+
+  getStatus() {
+    return this.guard.getPilotGuardStatus();
+  }
+
+  async createPilotRun(input: CreatePilotRunInput) {
+    assertSafePilotText(input);
+    this.validateLimits(input);
+    const account = await this.db.integrationAccount.findUnique({ where: { id: input.accountId } });
+    if (!account) throw new RealPilotGuardBlockedError(['ACCOUNT_NOT_FOUND']);
+    const run = await this.db.pilotRun.create({
+      data: {
+        accountId: input.accountId,
+        name: input.name,
+        mode: input.mode,
+        status: 'DRAFT',
+        accountSlug: account.slug,
+        allowedSkus: input.allowedSkus ?? [],
+        allowedMagazordOrderIds: input.allowedMagazordOrderIds ?? [],
+        allowedBlingInvoiceIds: input.allowedBlingInvoiceIds ?? [],
+        allowedAccessKeys: input.allowedAccessKeys ?? [],
+        createdBy: 'admin-api',
+        steps: {
+          create: this.steps.getDefinitions().map((step) => ({
+            stepKey: step.stepKey,
+            stepOrder: step.stepOrder,
+            title: step.title,
+            description: step.description,
+            requiresConfirmation: step.requiresConfirmation,
+            requiresManualVerification: step.requiresManualVerification,
+            status: step.stepOrder === 1 ? 'READY' : 'PENDING',
+          })),
+        },
+      },
+      include: { steps: { orderBy: { stepOrder: 'asc' } }, account: true },
+    });
+    await this.log(run.accountId, run.id, 'real_pilot_created', 'Pilot run created');
+    return this.toSafeRun(run);
+  }
+
+  async listPilotRuns(filters: {
+    accountId?: string;
+    status?: string;
+    limit: number;
+    offset: number;
+  }) {
+    const runs = await this.db.pilotRun.findMany({
+      where: {
+        accountId: filters.accountId,
+        status: filters.status as PilotRunStatus | undefined,
+      },
+      orderBy: { createdAt: 'desc' },
+      take: filters.limit,
+      skip: filters.offset,
+      include: { steps: { orderBy: { stepOrder: 'asc' } }, account: true },
+    });
+    return runs.map((run) => this.toSafeRun(run));
+  }
+
+  async getPilotRun(pilotRunId: string) {
+    return this.toSafeRun(await this.getRun(pilotRunId));
+  }
+
+  async getPilotRunStatus(pilotRunId: string) {
+    const run = await this.getRun(pilotRunId);
+    return this.toSafeRun(run);
+  }
+
+  async runPreflight(pilotRunId: string) {
+    const run = this.ensureMutable(await this.getRun(pilotRunId));
+    const result = await this.preflight.run(run.accountId);
+    await this.db.pilotRun.update({
+      where: { id: run.id },
+      data: {
+        status: 'READY',
+        preflightSnapshot: result as Prisma.InputJsonValue,
+        startedAt: run.startedAt ?? new Date(),
+      },
+    });
+    await this.markStep(run.id, 'PRECHECK_PRODUCTION_READINESS', 'PASSED', { result });
+    await this.log(
+      run.accountId,
+      run.id,
+      'real_pilot_preflight_succeeded',
+      'Pilot preflight completed',
+    );
+    return result;
+  }
+
+  async dryRunStep(
+    pilotRunId: string,
+    stepKey: RealPilotStepKey,
+    input: PilotStepConfirmationInput,
+  ) {
+    assertSafePilotText(input);
+    const run = this.ensureMutable(await this.getRun(pilotRunId));
+    const step = this.findStep(run, stepKey);
+    this.assertStepOrder(run, stepKey, step.stepOrder);
+    const result = await this.executeStepLogic(run, stepKey, input, true);
+    await this.markStep(run.id, stepKey, 'PASSED', { dryRunResult: result });
+    return { stepKey, writesPerformed: false, dryRunResult: result };
+  }
+
+  async executeStep(
+    pilotRunId: string,
+    stepKey: RealPilotStepKey,
+    input: PilotStepConfirmationInput,
+  ) {
+    assertSafePilotText(input);
+    const run = this.ensureMutable(await this.getRun(pilotRunId));
+    const step = this.findStep(run, stepKey);
+    const definition = this.steps.getDefinition(stepKey);
+    if (!definition) throw new RealPilotStepNotFoundError();
+    this.assertStepOrder(run, stepKey, step.stepOrder);
+    if (definition.realWrite) {
+      this.guard.assertPilotEnabled();
+      this.guard.assertConfirmation(input);
+      if (definition.dryRunStepKey) {
+        const dryRun = this.findStep(run, definition.dryRunStepKey);
+        this.guard.assertDryRunCompleted(dryRun.status === 'PASSED');
+      }
+    }
+    const result = await this.executeStepLogic(run, stepKey, input, false);
+    await this.markStep(run.id, stepKey, 'PASSED', { result });
+    return { stepKey, status: 'PASSED', result };
+  }
+
+  async markStepManuallyVerified(
+    pilotRunId: string,
+    stepKey: RealPilotStepKey,
+    input: PilotManualVerifyInput,
+  ) {
+    assertSafePilotText(input);
+    const run = this.ensureMutable(await this.getRun(pilotRunId));
+    const step = this.findStep(run, stepKey);
+    if (!step.requiresManualVerification) {
+      throw new RealPilotActionNotAllowedError('Step does not accept manual verification');
+    }
+    const status: PilotRunStepStatus = input.verified ? 'PASSED' : 'MANUAL_VERIFICATION_REQUIRED';
+    await this.markStep(run.id, stepKey, status, {
+      result: sanitizePilotData({ verified: input.verified, note: input.note }),
+    });
+    return this.getPilotRunStatus(run.id);
+  }
+
+  async abortPilotRun(pilotRunId: string, input: PilotAbortInput) {
+    assertSafePilotText(input);
+    const run = this.ensureMutable(await this.getRun(pilotRunId));
+    await this.db.pilotRun.update({
+      where: { id: run.id },
+      data: { status: 'ABORTED', abortedAt: new Date(), abortReason: input.reason },
+    });
+    await this.log(run.accountId, run.id, 'real_pilot_aborted', 'Pilot run aborted');
+    return this.getPilotRunStatus(run.id);
+  }
+
+  async completePilotRun(pilotRunId: string) {
+    const run = this.ensureMutable(await this.getRun(pilotRunId));
+    const requiredIncomplete = run.steps.filter(
+      (step) =>
+        !this.steps.getDefinition(step.stepKey)?.optional &&
+        step.status !== 'PASSED' &&
+        step.status !== 'SKIPPED',
+    );
+    if (requiredIncomplete.length > 0) {
+      throw new RealPilotGuardBlockedError(['REQUIRED_STEPS_INCOMPLETE']);
+    }
+    const finalReport = await this.report.generate(run.id);
+    await this.db.pilotRun.update({
+      where: { id: run.id },
+      data: {
+        status: 'COMPLETED',
+        finishedAt: new Date(),
+        finalReport: finalReport as Prisma.InputJsonValue,
+      },
+    });
+    return finalReport;
+  }
+
+  async generateFinalReport(pilotRunId: string) {
+    const report = await this.report.generate(pilotRunId);
+    if (!report) throw new RealPilotRunNotFoundError();
+    return report;
+  }
+
+  private async executeStepLogic(
+    run: PilotRunWithSteps,
+    stepKey: RealPilotStepKey,
+    input: PilotStepConfirmationInput,
+    dryRun: boolean,
+  ): Promise<unknown> {
+    try {
+      if (stepKey === 'DRY_RUN_ORDER_TO_BLING') {
+        const orderId = this.firstJsonString(
+          run.allowedMagazordOrderIds,
+          'MAGAZORD_ORDER_REQUIRED',
+        );
+        return sanitizePilotData(
+          await this.blingHomologation.dryRunOrderToBling(run.accountId, orderId),
+        );
+      }
+      if (stepKey === 'REAL_SYNC_ORDER_TO_BLING') {
+        if (dryRun) return await this.executeStepLogic(run, 'DRY_RUN_ORDER_TO_BLING', input, true);
+        if (!input.force && run.mode === 'DRY_RUN_ONLY')
+          throw new RealPilotGuardBlockedError(['DRY_RUN_ONLY_MODE']);
+        const orderId = this.firstJsonString(
+          run.allowedMagazordOrderIds,
+          'MAGAZORD_ORDER_REQUIRED',
+        );
+        return sanitizePilotData(
+          await this.blingHomologation.runRealOrderSync(run.accountId, orderId, {
+            confirmRealBlingWrite: true,
+            confirmationPhrase: 'I_UNDERSTAND_THIS_WRITES_TO_BLING',
+            force: input.force,
+          }),
+        );
+      }
+      if (stepKey === 'DRY_RUN_INVOICE_TO_MAGAZORD') {
+        const invoiceId = this.firstJsonString(
+          run.allowedBlingInvoiceIds,
+          'BLING_INVOICE_REQUIRED',
+        );
+        return sanitizePilotData(
+          await this.invoiceSync.dryRunSyncInvoiceToMagazord(run.accountId, invoiceId, {
+            force: input.force,
+          }),
+        );
+      }
+      if (stepKey === 'REAL_SYNC_INVOICE_TO_MAGAZORD') {
+        if (dryRun)
+          return await this.executeStepLogic(run, 'DRY_RUN_INVOICE_TO_MAGAZORD', input, true);
+        throw new RealPilotGuardBlockedError(['REAL_MAGAZORD_INVOICE_WRITE_BLOCKED_BY_DEFAULT']);
+      }
+      if (stepKey === 'FINAL_RECONCILIATION') {
+        return sanitizePilotData(await this.reconciliation.getAccountReport(run.accountId));
+      }
+      if (stepKey === 'FINAL_REPORT') {
+        return sanitizePilotData(await this.report.generate(run.id));
+      }
+      return sanitizePilotData({
+        stepKey,
+        dryRun,
+        writesPerformed: false,
+        message: 'Step validated as controlled/no-op in this stage.',
+      });
+    } catch (error) {
+      const message = safeErrorMessage(error);
+      await this.markStep(run.id, stepKey, 'FAILED', { lastError: message });
+      throw error;
+    }
+  }
+
+  private validateLimits(input: CreatePilotRunInput): void {
+    if ((input.allowedSkus ?? []).length > 3 || (input.allowedMagazordOrderIds ?? []).length > 1) {
+      throw new RealPilotGuardBlockedError(['REAL_PILOT_LIMIT_EXCEEDED']);
+    }
+  }
+
+  private async getRun(pilotRunId: string): Promise<PilotRunWithSteps> {
+    const run = await this.db.pilotRun.findUnique({
+      where: { id: pilotRunId },
+      include: { steps: { orderBy: { stepOrder: 'asc' } }, account: true },
+    });
+    if (!run) throw new RealPilotRunNotFoundError();
+    return run;
+  }
+
+  private ensureMutable(run: PilotRunWithSteps): PilotRunWithSteps {
+    if (run.status === 'ABORTED') throw new RealPilotAlreadyAbortedError();
+    if (run.status === 'COMPLETED') throw new RealPilotAlreadyCompletedError();
+    return run;
+  }
+
+  private findStep(run: PilotRunWithSteps, stepKey: string) {
+    const step = run.steps.find((item) => item.stepKey === stepKey);
+    if (!step) throw new RealPilotStepNotFoundError();
+    return step;
+  }
+
+  private assertStepOrder(run: PilotRunWithSteps, stepKey: RealPilotStepKey, order: number): void {
+    if (this.hasScopedOrderDependencySatisfied(run, stepKey)) return;
+    const previousBlocking = run.steps.find(
+      (step) =>
+        step.stepOrder < order &&
+        !this.steps.getDefinition(step.stepKey)?.optional &&
+        step.status !== 'PASSED' &&
+        step.status !== 'SKIPPED',
+    );
+    if (previousBlocking) throw new RealPilotStepOutOfOrderError();
+  }
+
+  private hasScopedOrderDependencySatisfied(run: PilotRunWithSteps, stepKey: RealPilotStepKey) {
+    if (run.mode !== 'REAL_CONTROLLED' || stepKey !== 'REAL_SYNC_ORDER_TO_BLING') return false;
+    return run.steps.some(
+      (step) => step.stepKey === 'DRY_RUN_ORDER_TO_BLING' && step.status === 'PASSED',
+    );
+  }
+
+  private async markStep(
+    pilotRunId: string,
+    stepKey: string,
+    status: PilotRunStepStatus,
+    data: { result?: unknown; dryRunResult?: unknown; lastError?: string },
+  ): Promise<void> {
+    const safeData = sanitizePilotData(data);
+    try {
+      assertSafePilotText(safeData);
+    } catch {
+      throw new RealPilotUnsafePayloadError();
+    }
+    await this.db.pilotRunStep.update({
+      where: { pilotRunId_stepKey: { pilotRunId, stepKey } },
+      data: {
+        status,
+        startedAt: new Date(),
+        finishedAt: new Date(),
+        result: safeData.result as Prisma.InputJsonValue | undefined,
+        dryRunResult: safeData.dryRunResult as Prisma.InputJsonValue | undefined,
+        lastError: safeData.lastError,
+      },
+    });
+  }
+
+  private firstJsonString(value: Prisma.JsonValue, blocker: string): string {
+    if (Array.isArray(value) && typeof value[0] === 'string') return value[0];
+    throw new RealPilotGuardBlockedError([blocker]);
+  }
+
+  private toSafeRun(run: PilotRunWithSteps) {
+    return sanitizePilotData({
+      id: run.id,
+      accountId: run.accountId,
+      accountSlug: run.accountSlug ?? run.account.slug,
+      name: run.name,
+      status: run.status,
+      mode: run.mode,
+      startedAt: run.startedAt,
+      finishedAt: run.finishedAt,
+      abortedAt: run.abortedAt,
+      abortReason: run.abortReason,
+      allowedSkus: run.allowedSkus,
+      allowedMagazordOrderIds: run.allowedMagazordOrderIds,
+      allowedBlingInvoiceIds: run.allowedBlingInvoiceIds,
+      allowedAccessKeys: run.allowedAccessKeys,
+      steps: run.steps.map((step) => ({
+        id: step.id,
+        stepKey: step.stepKey,
+        status: step.status,
+        stepOrder: step.stepOrder,
+        title: step.title,
+        description: step.description,
+        requiresConfirmation: step.requiresConfirmation,
+        requiresManualVerification: step.requiresManualVerification,
+        lastError: step.lastError,
+        hasResult: step.result != null,
+        hasDryRunResult: step.dryRunResult != null,
+      })),
+      createdAt: run.createdAt,
+      updatedAt: run.updatedAt,
+    });
+  }
+
+  private async log(
+    accountId: string,
+    entityId: string,
+    action: string,
+    message: string,
+  ): Promise<void> {
+    await this.syncLogs.logInfo({
+      accountId,
+      entity: 'RealPilot',
+      entityId,
+      action,
+      direction: 'INTERNAL',
+      message,
+    });
+  }
+}
+
+
+===== FILE: src/real-order-pilot/services/real-order-pilot-execution.service.ts =====
+
+import { Injectable } from '@nestjs/common';
+import { AppConfigService } from '../../config/app-config.service';
+import { DatabaseService } from '../../database/database.service';
+import { OrderItemMappingService } from '../../domain/orders/order-item-mapping.service';
+import { OrderMappingService } from '../../domain/orders/order-mapping.service';
+import { SyncLogService } from '../../domain/sync/sync-log.service';
+import { RealControlledExecutionService } from '../../real-controlled-enablement/services/real-controlled-execution.service';
+import {
+  RealOrderPilotDisabledError,
+  RealOrderPilotDryRunRequiredError,
+  RealOrderPilotOrderNotReadyError,
+  RealOrderPilotRunNotFoundError,
+  RealOrderPilotWriteBlockedError,
+} from '../real-order-pilot.errors';
+import { REAL_ORDER_PILOT_WARNINGS_REQUIRING_ACCEPTANCE } from '../real-order-pilot.types';
+import {
+  RealOrderPilotExecuteInput,
+  RealOrderPilotExecutionPreviewInput,
+} from '../real-order-pilot.schemas';
+import { RealOrderPilotReadinessService } from './real-order-pilot-readiness.service';
+import { RealOrderPilotSafetyService } from './real-order-pilot-safety.service';
+
+@Injectable()
+export class RealOrderPilotExecutionService {
+  constructor(
+    private readonly config: AppConfigService,
+    private readonly db: DatabaseService,
+    private readonly orders: OrderMappingService,
+    private readonly items: OrderItemMappingService,
+    private readonly readiness: RealOrderPilotReadinessService,
+    private readonly realControlled: RealControlledExecutionService,
+    private readonly syncLogs: SyncLogService,
+    private readonly safety: RealOrderPilotSafetyService,
+  ) {}
+
+  async preview(
+    accountId: string,
+    magazordOrderId: string,
+    input: RealOrderPilotExecutionPreviewInput,
+  ) {
+    const blockers: string[] = [];
+    const warnings: string[] = [];
+    const order = await this.orders.findByMagazordOrderId(accountId, magazordOrderId);
+    const run = await this.getPilotRunOptional(input.pilotRunId);
+    const readiness = await this.readiness.getReadiness(accountId, magazordOrderId);
+    if (!order) blockers.push('ORDER_NOT_PREPARED_LOCALLY');
+    if (!run) blockers.push('PILOT_RUN_NOT_FOUND');
+    if (run && run.mode !== 'REAL_CONTROLLED') blockers.push('PILOT_RUN_NOT_REAL_CONTROLLED');
+    if (!this.config.realOrderPilotEnabled) blockers.push('REAL_ORDER_PILOT_DISABLED');
+    if (!this.config.realOrderPilotAllowBlingWrite)
+      blockers.push('REAL_ORDER_PILOT_BLING_WRITE_DISABLED');
+    if (!this.config.blingRealSyncEnabled) blockers.push('BLING_REAL_SYNC_DISABLED');
+    if (!this.config.realControlledEnabled) blockers.push('REAL_CONTROLLED_ENABLEMENT_DISABLED');
+    if (this.config.realOrderPilotBlockExecutionByDefault) {
+      blockers.push('REAL_ORDER_PILOT_BLOCK_EXECUTION_BY_DEFAULT');
+    }
+    if (run && !this.hasDryRun(run)) blockers.push('DRY_RUN_ORDER_TO_BLING_NOT_REGISTERED');
+    const itemCount = order ? (await this.items.listByOrder(order.id)).length : 0;
+    if (itemCount > this.config.realOrderPilotMaxItems) blockers.push('ORDER_ITEM_LIMIT_EXCEEDED');
+    const readinessBlockers = (readiness as { blockers?: string[] }).blockers ?? [];
+    const readinessWarnings = (readiness as { warnings?: string[] }).warnings ?? [];
+    const warningsRequiringAcceptance = getWarningsRequiringAcceptance(readinessWarnings);
+    blockers.push(...readinessBlockers);
+    warnings.push(...readinessWarnings);
+    return this.safety.sanitizeOutput({
+      canExecuteReal: blockers.length === 0,
+      blockers: Array.from(new Set(blockers)),
+      warnings: Array.from(new Set(warnings)),
+      readiness,
+      warningsRequiringAcceptance,
+      exactRequiredEnv: [
+        'REAL_ORDER_PILOT_ENABLED=true',
+        'REAL_ORDER_PILOT_ALLOW_BLING_WRITE=true',
+        'REAL_CONTROLLED_ENABLEMENT_ENABLED=true',
+        'REAL_CONTROLLED_BLOCK_ORDER_REAL_SYNC_BY_DEFAULT=false',
+        'BLING_REAL_SYNC_ENABLED=true',
+      ],
+      exactRequiredAllowlists: {
+        REAL_ORDER_PILOT_ALLOWED_ACCOUNT_SLUGS: 'loja-real-oauth',
+        REAL_ORDER_PILOT_ALLOWED_MAGAZORD_ORDER_IDS: 'MAGAZORD_ORDER_ID_PILOTO',
+        REAL_ORDER_PILOT_ALLOWED_SKUS: 'SKU_PILOTO',
+      },
+      exactRequiredConfirmations: [
+        'I_UNDERSTAND_THIS_CREATES_ONE_REAL_BLING_ORDER',
+        ...(warningsRequiringAcceptance.length > 0
+          ? ['I_ACCEPT_CUSTOMER_PAYMENT_WARNINGS_FOR_ONE_ORDER']
+          : []),
+      ],
+      nextRecommendedAction:
+        blockers.length === 0
+          ? 'Execute the real step once, then manually verify it in Bling.'
+          : 'Resolve blockers without enabling broad sync.',
+    });
+  }
+
+  async execute(accountId: string, magazordOrderId: string, input: RealOrderPilotExecuteInput) {
+    if (!this.config.realOrderPilotEnabled) throw new RealOrderPilotDisabledError();
+    if (!this.config.realOrderPilotAllowBlingWrite || !this.config.blingRealSyncEnabled) {
+      throw new RealOrderPilotWriteBlockedError();
+    }
+    this.safety.assertConfirmation(input);
+    const order = await this.orders.getByMagazordOrderId(accountId, magazordOrderId);
+    if (order.blingOrderId && !input.force) {
+      return this.safety.sanitizeOutput({
+        action: 'SKIPPED',
+        status: 'SKIPPED',
+        reason: 'ORDER_ALREADY_SYNCED_TO_BLING',
+        blingOrderIdPresent: true,
+      });
+    }
+    const run = await this.getPilotRun(input.pilotRunId);
+    this.safety.assertPilotRunRealControlled(run);
+    if (!this.hasDryRun(run)) throw new RealOrderPilotDryRunRequiredError();
+    const readiness = await this.readiness.getReadiness(accountId, magazordOrderId);
+    const blockers = (readiness as { blockers?: string[] }).blockers ?? [];
+    if (blockers.length > 0) throw new RealOrderPilotOrderNotReadyError(blockers);
+    const warnings = (readiness as { warnings?: string[] }).warnings ?? [];
+    const warningsRequiringAcceptance = getWarningsRequiringAcceptance(warnings);
+    this.safety.assertWarningAcceptance(warningsRequiringAcceptance, input);
+    const itemCount = (await this.items.listByOrder(order.id)).length;
+    this.safety.assertSingleOrder(1);
+    this.safety.assertItemLimit(itemCount);
+    const result = await this.realControlled.executeRealStep(
+      input.pilotRunId,
+      'REAL_SYNC_ORDER_TO_BLING',
+      {
+        confirmRealExecution: true,
+        confirmationPhrase: this.config.realControlledConfirmationPhrase,
+        force: input.force ?? false,
+      },
+    );
+    await this.syncLogs.logInfo({
+      accountId,
+      entity: 'RealOrderPilot',
+      entityId: magazordOrderId,
+      action: 'real_order_pilot_execute_real_bling',
+      direction: 'MAGAZORD_TO_BLING',
+      message: 'Real order pilot delegated one order real execution.',
+    });
+    return this.safety.sanitizeOutput(result);
+  }
+
+  async manualVerify(
+    accountId: string,
+    magazordOrderId: string,
+    input: { pilotRunId: string; verified: boolean; note?: string },
+  ) {
+    const run = await this.getPilotRun(input.pilotRunId);
+    await this.db.pilotRunStep.updateMany({
+      where: { pilotRunId: run.id, stepKey: 'MANUAL_VERIFY_ORDER_IN_BLING' },
+      data: {
+        status: input.verified ? 'PASSED' : 'MANUAL_VERIFICATION_REQUIRED',
+        result: this.safety.sanitizeOutput({ verified: input.verified, note: input.note }),
+        finishedAt: input.verified ? new Date() : undefined,
+      },
+    });
+    await this.syncLogs.logInfo({
+      accountId,
+      entity: 'RealOrderPilot',
+      entityId: magazordOrderId,
+      action: 'real_order_pilot_manual_verify_bling',
+      direction: 'INTERNAL',
+      message: 'Real order pilot manual verification updated.',
+    });
+    return this.safety.sanitizeOutput({
+      pilotRunId: input.pilotRunId,
+      magazordOrderId,
+      verified: input.verified,
+      nextRecommendedAction: input.verified
+        ? 'Generate post-execution report and freeze or complete the pilot.'
+        : 'Keep the run paused until manual verification is complete.',
+    });
+  }
+
+  private async getPilotRun(pilotRunId: string) {
+    const run = await this.db.pilotRun.findUnique({
+      where: { id: pilotRunId },
+      include: { steps: true },
+    });
+    if (!run) throw new RealOrderPilotRunNotFoundError();
+    return run;
+  }
+
+  private getPilotRunOptional(pilotRunId: string) {
+    return this.db.pilotRun.findUnique({ where: { id: pilotRunId }, include: { steps: true } });
+  }
+
+  private hasDryRun(run: { steps: { stepKey: string; status: string; dryRunResult: unknown }[] }) {
+    return run.steps.some(
+      (step) =>
+        step.stepKey === 'DRY_RUN_ORDER_TO_BLING' &&
+        step.status === 'PASSED' &&
+        step.dryRunResult !== null,
+    );
+  }
+}
+
+function getWarningsRequiringAcceptance(warnings: string[]): string[] {
+  const required = new Set<string>(REAL_ORDER_PILOT_WARNINGS_REQUIRING_ACCEPTANCE);
+  return Array.from(new Set(warnings.filter((warning) => required.has(warning))));
+}
+
+
+===== FILE: src/first-real-order-wizard/services/first-real-order-wizard-execution.service.ts =====
+
+MISSING FILE
+
+
+===== FILE: src/first-real-order-wizard/services/first-real-order-wizard-promotion.service.ts =====
+
+MISSING FILE
+
+
+===== FILE: src/real-controlled-enablement/real-controlled.errors.ts =====
+
+import { ApplicationError } from '../common/errors/application-error';
+
+export class RealControlledDisabledError extends ApplicationError {
+  constructor() {
+    super('REAL_CONTROLLED_DISABLED', 'Real controlled enablement is disabled', 403);
+  }
+}
+
+export class RealControlledPromotionNotAllowedError extends ApplicationError {
+  constructor(blockers: string[] = []) {
+    super(
+      'REAL_CONTROLLED_PROMOTION_NOT_ALLOWED',
+      `Real controlled promotion is not allowed${blockers.length > 0 ? `: ${blockers.join(', ')}` : ''}`,
+      403,
+    );
+  }
+}
+
+export class RealControlledConfirmationRequiredError extends ApplicationError {
+  constructor() {
+    super(
+      'REAL_CONTROLLED_CONFIRMATION_REQUIRED',
+      'Real controlled confirmation phrase is required',
+      400,
+    );
+  }
+}
+
+export class RealControlledDryRunRequiredError extends ApplicationError {
+  constructor(stepKey?: string) {
+    super(
+      'REAL_CONTROLLED_DRY_RUN_REQUIRED',
+      `Dry-run is required before real controlled execution${stepKey ? ` for ${stepKey}` : ''}`,
+      400,
+    );
+  }
+}
+
+export class RealControlledLimitExceededError extends ApplicationError {
+  constructor() {
+    super('REAL_CONTROLLED_LIMIT_EXCEEDED', 'Real controlled single-entity limit exceeded', 400);
+  }
+}
+
+export class RealControlledUnsafeStepError extends ApplicationError {
+  constructor(stepKey?: string) {
+    super(
+      'REAL_CONTROLLED_UNSAFE_STEP',
+      `Step ${stepKey ?? 'unknown'} is not allowed for real controlled execution`,
+      403,
+    );
+  }
+}
+
+export class RealControlledFeatureFlagBlockedError extends ApplicationError {
+  constructor(blocker: string) {
+    super('REAL_CONTROLLED_FEATURE_FLAG_BLOCKED', blocker, 403);
+  }
+}
+
+export class RealControlledGuardBlockedError extends ApplicationError {
+  constructor(blockers: string[] = []) {
+    super(
+      'REAL_CONTROLLED_GUARD_BLOCKED',
+      `Real controlled guard blocked the operation${blockers.length > 0 ? `: ${blockers.join(', ')}` : ''}`,
+      403,
+    );
+  }
+}
+
+export class RealControlledRunNotFoundError extends ApplicationError {
+  constructor() {
+    super('REAL_CONTROLLED_RUN_NOT_FOUND', 'Pilot run not found', 404);
+  }
+}
+
+export class RealControlledAlreadyExecutedError extends ApplicationError {
+  constructor(stepKey?: string) {
+    super(
+      'REAL_CONTROLLED_ALREADY_EXECUTED',
+      `Real controlled step already executed${stepKey ? `: ${stepKey}` : ''}`,
+      409,
+    );
+  }
+}
+
+export class RealControlledBulkExecutionBlockedError extends ApplicationError {
+  constructor() {
+    super('REAL_CONTROLLED_BULK_EXECUTION_BLOCKED', 'Bulk real execution is blocked', 400);
+  }
+}
+
+
+===== FILE: src/real-pilot/real-pilot.errors.ts =====
+
+import { ApplicationError } from '../common/errors/application-error';
+
+export class RealPilotDisabledError extends ApplicationError {
+  constructor() {
+    super('REAL_PILOT_DISABLED', 'Real pilot execution is disabled', 403, false);
+  }
+}
+
+export class RealPilotRunNotFoundError extends ApplicationError {
+  constructor() {
+    super('REAL_PILOT_RUN_NOT_FOUND', 'Pilot run not found', 404, false);
+  }
+}
+
+export class RealPilotStepNotFoundError extends ApplicationError {
+  constructor() {
+    super('REAL_PILOT_STEP_NOT_FOUND', 'Pilot run step not found', 404, false);
+  }
+}
+
+export class RealPilotStepOutOfOrderError extends ApplicationError {
+  constructor() {
+    super('REAL_PILOT_STEP_OUT_OF_ORDER', 'Pilot step cannot be executed out of order', 409, false);
+  }
+}
+
+export class RealPilotConfirmationRequiredError extends ApplicationError {
+  constructor() {
+    super('REAL_PILOT_CONFIRMATION_REQUIRED', 'Real pilot confirmation is required', 400, false);
+  }
+}
+
+export class RealPilotGuardBlockedError extends ApplicationError {
+  constructor(blockers: string[]) {
+    super(
+      'REAL_PILOT_GUARD_BLOCKED',
+      `Real pilot guard blocked this action: ${blockers.join(', ')}`,
+      403,
+      false,
+    );
+  }
+}
+
+export class RealPilotPreflightFailedError extends ApplicationError {
+  constructor(blockers: string[]) {
+    super(
+      'REAL_PILOT_PREFLIGHT_FAILED',
+      `Real pilot preflight has blockers: ${blockers.join(', ')}`,
+      400,
+      false,
+    );
+  }
+}
+
+export class RealPilotDryRunRequiredError extends ApplicationError {
+  constructor() {
+    super('REAL_PILOT_DRY_RUN_REQUIRED', 'A dry-run must pass before this write step', 400, false);
+  }
+}
+
+export class RealPilotAlreadyCompletedError extends ApplicationError {
+  constructor() {
+    super('REAL_PILOT_ALREADY_COMPLETED', 'Pilot run is already completed', 409, false);
+  }
+}
+
+export class RealPilotAlreadyAbortedError extends ApplicationError {
+  constructor() {
+    super('REAL_PILOT_ALREADY_ABORTED', 'Pilot run is aborted', 409, false);
+  }
+}
+
+export class RealPilotActionNotAllowedError extends ApplicationError {
+  constructor(message = 'Pilot action is not allowed') {
+    super('REAL_PILOT_ACTION_NOT_ALLOWED', message, 403, false);
+  }
+}
+
+export class RealPilotUnsafePayloadError extends ApplicationError {
+  constructor() {
+    super('REAL_PILOT_UNSAFE_PAYLOAD', 'Pilot payload contains unsafe content', 400, false);
+  }
+}
+
+
+===== FILE: src/real-order-pilot/real-order-pilot.errors.ts =====
+
+import { ApplicationError } from '../common/errors/application-error';
+
+export class RealOrderPilotDisabledError extends ApplicationError {
+  constructor() {
+    super('REAL_ORDER_PILOT_DISABLED', 'Real order pilot is disabled', 403);
+  }
+}
+
+export class RealOrderPilotReadBlockedError extends ApplicationError {
+  constructor() {
+    super('REAL_ORDER_PILOT_READ_BLOCKED', 'Real Magazord order read is blocked', 403);
+  }
+}
+
+export class RealOrderPilotWriteBlockedError extends ApplicationError {
+  constructor() {
+    super('REAL_ORDER_PILOT_WRITE_BLOCKED', 'Real Bling order write is blocked', 403);
+  }
+}
+
+export class RealOrderPilotOrderNotAllowedError extends ApplicationError {
+  constructor() {
+    super('REAL_ORDER_PILOT_ORDER_NOT_ALLOWED', 'Magazord order is not allowlisted', 403);
+  }
+}
+
+export class RealOrderPilotSkuNotAllowedError extends ApplicationError {
+  constructor(sku?: string) {
+    super(
+      'REAL_ORDER_PILOT_SKU_NOT_ALLOWED',
+      `SKU is not allowlisted${sku ? `: ${sku}` : ''}`,
+      403,
+    );
+  }
+}
+
+export class RealOrderPilotOrderNotReadyError extends ApplicationError {
+  constructor(blockers: string[] = []) {
+    super(
+      'REAL_ORDER_PILOT_ORDER_NOT_READY',
+      `Order is not ready for the real order pilot${blockers.length ? `: ${blockers.join(', ')}` : ''}`,
+      400,
+    );
+  }
+}
+
+export class RealOrderPilotDryRunRequiredError extends ApplicationError {
+  constructor() {
+    super('REAL_ORDER_PILOT_DRY_RUN_REQUIRED', 'A Bling dry-run must be registered first', 400);
+  }
+}
+
+export class RealOrderPilotConfirmationRequiredError extends ApplicationError {
+  constructor() {
+    super(
+      'REAL_ORDER_PILOT_CONFIRMATION_REQUIRED',
+      'Real order pilot confirmation phrase is required',
+      400,
+    );
+  }
+}
+
+export class RealOrderPilotWarningAcceptanceRequiredError extends ApplicationError {
+  constructor(warnings: string[] = []) {
+    super(
+      'REAL_ORDER_PILOT_WARNING_ACCEPTANCE_REQUIRED',
+      `Explicit warning acceptance is required before real order execution${
+        warnings.length ? `: ${warnings.join(', ')}` : ''
+      }`,
+      400,
+    );
+  }
+}
+
+export class RealOrderPilotBulkBlockedError extends ApplicationError {
+  constructor() {
+    super('REAL_ORDER_PILOT_BULK_BLOCKED', 'Bulk order pilot execution is blocked', 400);
+  }
+}
+
+export class RealOrderPilotMappingRequiredError extends ApplicationError {
+  constructor() {
+    super('REAL_ORDER_PILOT_MAPPING_REQUIRED', 'Product or variation mapping is required', 400);
+  }
+}
+
+export class RealOrderPilotAlreadySyncedError extends ApplicationError {
+  constructor() {
+    super('REAL_ORDER_PILOT_ALREADY_SYNCED', 'Order already has a Bling order id', 409);
+  }
+}
+
+export class RealOrderPilotRunNotFoundError extends ApplicationError {
+  constructor() {
+    super('REAL_ORDER_PILOT_RUN_NOT_FOUND', 'Pilot run not found', 404);
+  }
+}
+
+export class RealOrderPilotUnsafePayloadError extends ApplicationError {
+  constructor() {
+    super('REAL_ORDER_PILOT_UNSAFE_PAYLOAD', 'Real order pilot payload is unsafe', 400);
+  }
+}

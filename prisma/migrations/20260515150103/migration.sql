@@ -1,0 +1,2 @@
+-- RenameIndex
+ALTER INDEX "CategoryAttributeMapping_categoryMappingId_attributeMappingId_k" RENAME TO "CategoryAttributeMapping_categoryMappingId_attributeMapping_key";
