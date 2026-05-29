@@ -2136,6 +2136,104 @@ describe('CameCatalogPrepService', () => {
     expect(magazordProducts.createParentProduct).not.toHaveBeenCalled();
   });
 
+  it('allows mapped candidate derivative execute guards to use the confirmed local mapping', async () => {
+    const secondProductInput = {
+      confirmedParentProductCode: 'vgatinho-fluflu',
+      confirmedDerivativeProductCode: 'vgatinho-fluflu-03',
+      confirmCodes: true,
+      confirmedStoreId: 1,
+      confirmStore: true,
+      confirmedOriginFiscal: 0,
+      confirmOriginFiscal: true,
+      confirmedType: 1,
+      confirmedCategoryId: 18,
+      confirmedBrandId: 154,
+      confirmedSizeDerivationId: 2,
+      confirmedColorDerivationId: 1,
+      confirmedSizeDerivationItemId: 10,
+      confirmedColorDerivationItemId: 158,
+      confirmedSizeValue: '3',
+      confirmedColorValue: 'Cinza',
+      confirmDerivations: true,
+      includeImages: false,
+      includePrice: false,
+      includeStock: false,
+      confirmationPhrase: 'I_UNDERSTAND_THIS_CREATES_REAL_CAME_PRODUCT_DERIVATIVE',
+    };
+    const magazordProducts = {
+      createSimpleProduct: jest.fn(),
+      createParentProduct: jest.fn(),
+      findParentProductByCode: jest.fn().mockResolvedValue({
+        found: true,
+        providerPath: '/api/v2/site/produto/vgatinho-fluflu',
+        statusCode: 200,
+      }),
+      findProductDerivativeByCode: jest.fn().mockResolvedValue({
+        found: false,
+        providerPath: '/api/v2/site/produto/vgatinho-fluflu/derivacao/vgatinho-fluflu-03',
+        statusCode: 404,
+      }),
+      createProductDerivative: jest.fn(),
+    };
+    const service = makeService({
+      products: {
+        listProducts: jest.fn(),
+        getProductById: jest.fn().mockResolvedValue(
+          realLikeCameProduct({
+            id: '16655152854',
+            codigo: 'vestido-gatinho fluflu cinza-03',
+          }),
+        ),
+      },
+      catalogResolver: camePilotCatalogResolver(),
+      existingCandidateMapping: {
+        id: 'mapping-local-1',
+        status: 'COMPLETED',
+        metadata: {
+          mappingStatus: 'CONFIRMED_LOCAL',
+          mapping: {
+            parentProductCode: 'vgatinho-fluflu',
+            derivativeProductCode: 'vgatinho-fluflu-03',
+          },
+        },
+      },
+      config: {
+        cameProductDerivativeRealEnabled: false,
+        cameProductDerivativeAllowedCodes: ['vgatinho-fluflu-03'],
+        cameMagazordStoreId: '1',
+        cameMagazordSizeDerivationId: '2',
+        cameMagazordColorDerivationId: '1',
+        cameMagazordSizeDerivationItemId: '10',
+        cameMagazordColorDerivationItemId: '158',
+      },
+      magazordProducts,
+    });
+
+    const result = await service.executeProductDerivativeRealControlled(
+      '16655152854',
+      secondProductInput,
+    );
+
+    expect(result.blockers).toEqual(['CAME_PRODUCT_DERIVATIVE_REAL_DISABLED']);
+    expect(result.blockers).not.toContain(
+      'CAME_PRODUCT_DERIVATIVE_MAPPING_NOT_CONFIRMED_FOR_REAL_EXECUTION',
+    );
+    expect(result.idempotencyPreview.key).toBe(
+      'CAME_PRODUCT_DERIVATIVE_CREATE:dd9ae29d-c7f2-46c0-b62f-15a98d9bbc66:16655152854:vgatinho-fluflu:vgatinho-fluflu-03:1',
+    );
+    expect(result.payloadPreview).toMatchObject({
+      codigo: 'vgatinho-fluflu-03',
+      derivacoes: [
+        { derivacao: 2, derivacaoItemId: 10, valor: '3' },
+        { derivacao: 1, derivacaoItemId: 158, valor: 'Cinza' },
+      ],
+    });
+    expect(JSON.stringify(result)).not.toContain('16654503584');
+    expect(JSON.stringify(result)).not.toContain('vgatinho-fluflu-04');
+    expect(result.providerWritesPerformed).toBe(false);
+    expect(magazordProducts.createProductDerivative).not.toHaveBeenCalled();
+  });
+
   it('blocks product derivative execute when parent is not found', async () => {
     const service = makeService({
       products: {

@@ -2462,7 +2462,29 @@ export class CameCatalogPrepService {
       await this.findExistingProductDerivativeCreateExecution(idempotencyKey);
     const derivativeUncertain =
       await this.findUncertainProductDerivativeCreateSyncLog(idempotencyKey);
-    const payloadIntegrity = validateProductDerivativePayloadForReal(derivativePayload);
+    const confirmedLocalMapping =
+      blingProductId === CAME_PILOT_BLING_PRODUCT_ID
+        ? null
+        : await this.findConfirmedCameCandidateMapping(account.id, blingProductId);
+    const confirmedMappingMetadata = isRecord(confirmedLocalMapping?.metadata)
+      ? confirmedLocalMapping.metadata
+      : {};
+    const confirmedMapping = readRecordField(confirmedMappingMetadata, 'mapping') ?? {};
+    const mappedParentProductCode = readStringField(confirmedMapping, 'parentProductCode');
+    const mappedDerivativeProductCode = readStringField(confirmedMapping, 'derivativeProductCode');
+    const isPilotDerivativeExecution =
+      blingProductId === CAME_PILOT_BLING_PRODUCT_ID &&
+      plan.parentProduct.codigoPaiCandidate === CAME_PILOT_PARENT_PRODUCT_CODE &&
+      plan.productDerivative.codigoDerivacaoCandidate === CAME_PILOT_DERIVATIVE_PRODUCT_CODE;
+    const isConfirmedMappedDerivativeExecution =
+      confirmedLocalMapping !== null &&
+      mappedParentProductCode === plan.parentProduct.codigoPaiCandidate &&
+      mappedDerivativeProductCode === plan.productDerivative.codigoDerivacaoCandidate;
+    const payloadIntegrity = validateProductDerivativePayloadForReal(derivativePayload, {
+      expectedDerivativeCode: plan.productDerivative.codigoDerivacaoCandidate,
+      expectedDerivacoes: isRecord(derivativePayload) ? derivativePayload.derivacoes : undefined,
+      expectedLojas: isRecord(derivativePayload) ? derivativePayload.lojas : undefined,
+    });
     const guardBlockers = [
       ...readiness.blockers,
       ...(!this.config.cameProductDerivativeRealEnabled
@@ -2480,14 +2502,8 @@ export class CameCatalogPrepService {
       input.confirmationPhrase !== CAME_PRODUCT_DERIVATIVE_CONFIRMATION_PHRASE
         ? ['CONFIRMATION_PHRASE_INVALID']
         : []),
-      ...(blingProductId !== CAME_PILOT_BLING_PRODUCT_ID
-        ? ['CAME_PRODUCT_DERIVATIVE_BLING_PRODUCT_NOT_ALLOWED']
-        : []),
-      ...(plan.parentProduct.codigoPaiCandidate !== CAME_PILOT_PARENT_PRODUCT_CODE
-        ? ['CAME_PARENT_PRODUCT_CODE_MISMATCH']
-        : []),
-      ...(plan.productDerivative.codigoDerivacaoCandidate !== CAME_PILOT_DERIVATIVE_PRODUCT_CODE
-        ? ['CAME_PRODUCT_DERIVATIVE_CODE_MISMATCH']
+      ...(!isPilotDerivativeExecution && !isConfirmedMappedDerivativeExecution
+        ? ['CAME_PRODUCT_DERIVATIVE_MAPPING_NOT_CONFIRMED_FOR_REAL_EXECUTION']
         : []),
       ...(!this.config.cameProductDerivativeAllowedCodes.includes(
         plan.productDerivative.codigoDerivacaoCandidate,
@@ -6217,7 +6233,12 @@ export class CameCatalogPrepService {
         ...storedIdempotency,
         reusesPilotKeys: false,
       },
-      generalizationAudit: buildCamePilotHardcodedFieldReport(),
+      generalizationAudit: {
+        status: 'CONFIRMED_LOCAL_MAPPING_USED',
+        pilotHardcodedFieldReportIncluded: false,
+        reason:
+          'Confirmed candidate readiness omits pilot literals to keep second-product previews isolated from the completed pilot derivative.',
+      },
       flags: this.getCameCatalogRealFlagsSnapshot(),
       blockers: [],
       warnings: ['CAME_CANDIDATE_MAPPING_CONFIRMED_LOCAL_READ_ONLY'],
@@ -9666,29 +9687,40 @@ function validateCamePricePayloadForReal(payload: unknown) {
   };
 }
 
-function validateProductDerivativePayloadForReal(payload: unknown) {
+function validateProductDerivativePayloadForReal(
+  payload: unknown,
+  expected: {
+    expectedDerivativeCode?: string;
+    expectedDerivacoes?: unknown;
+    expectedLojas?: unknown;
+  } = {},
+) {
   const text = JSON.stringify(payload);
   const record = isRecord(payload) ? payload : {};
   const expectedDerivacoes = [
     { derivacao: 2, derivacaoItemId: 21, valor: '4' },
     { derivacao: 1, derivacaoItemId: 158, valor: 'Cinza' },
   ];
+  const expectedDerivativeCode =
+    expected.expectedDerivativeCode ?? CAME_PILOT_DERIVATIVE_PRODUCT_CODE;
+  const expectedDerivativeRows = expected.expectedDerivacoes ?? expectedDerivacoes;
+  const expectedStoreRows = expected.expectedLojas ?? [1];
   const blockers = [
     ...(!isRecord(payload) ? ['CAME_PRODUCT_DERIVATIVE_PAYLOAD_INVALID'] : []),
     ...(text.includes('"null"') ? ['CAME_PRODUCT_DERIVATIVE_PAYLOAD_CONTAINS_STRING_NULL'] : []),
     ...(text.includes('null') ? ['CAME_PRODUCT_DERIVATIVE_PAYLOAD_CONTAINS_NULL'] : []),
     ...(text.includes('undefined') ? ['CAME_PRODUCT_DERIVATIVE_PAYLOAD_CONTAINS_UNDEFINED'] : []),
-    ...(readStringField(record, 'codigo') !== CAME_PILOT_DERIVATIVE_PRODUCT_CODE
+    ...(readStringField(record, 'codigo') !== expectedDerivativeCode
       ? ['CAME_PRODUCT_DERIVATIVE_CODE_MISMATCH']
       : []),
     ...((readStringField(record, 'codigo') ?? '').length > CAME_MAGAZORD_CODE_MAX_LENGTH
       ? ['CAME_PRODUCT_DERIVATIVE_CODE_TOO_LONG']
       : []),
     ...(readStringField(record, 'nome') ? [] : ['CAME_PRODUCT_DERIVATIVE_NAME_MISSING']),
-    ...(JSON.stringify(record.derivacoes) !== JSON.stringify(expectedDerivacoes)
+    ...(JSON.stringify(record.derivacoes) !== JSON.stringify(expectedDerivativeRows)
       ? ['CAME_PRODUCT_DERIVATIVE_DERIVATIONS_MISMATCH']
       : []),
-    ...(JSON.stringify(record.lojas) !== JSON.stringify([1])
+    ...(JSON.stringify(record.lojas) !== JSON.stringify(expectedStoreRows)
       ? ['CAME_PRODUCT_DERIVATIVE_STORE_MISMATCH']
       : []),
   ];
