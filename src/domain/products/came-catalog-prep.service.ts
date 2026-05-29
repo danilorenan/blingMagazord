@@ -718,11 +718,10 @@ export class CameCatalogPrepService {
     const normalizedSlug = normalizeMagazordCode(sourceSku || (candidate.nome ?? ''));
     const codePlan = buildCameCatalogCodePlan({ originalSku: sourceSku || normalizedSlug });
     const rawImages = extractRawImages(rawProduct);
-    const imagePlan = this.buildCameImagePlan(
-      rawProduct,
-      rawImages,
-      this.config.cameImageMaxImages,
-    );
+    const imagePlan = this.buildCameImagePlan(rawProduct, rawImages, this.config.cameImageMaxImages, {
+      parentProductCode: codePlan.parentProductCodeCandidate,
+      derivativeProductCode: codePlan.derivativeProductCodeCandidate,
+    });
     const confirmedLocalMapping = await this.findConfirmedCameCandidateMapping(
       account.id,
       blingProductId,
@@ -3566,44 +3565,58 @@ export class CameCatalogPrepService {
     const account = await this.findCameAccount();
     const targetScope = input.confirmedTargetScope ?? 'DERIVATIVE';
     const maxImages = clampPositiveInt(input.maxImages ?? this.config.cameImageMaxImages, 1, 5);
+    const confirmedLocalMapping =
+      blingProductId === CAME_PILOT_BLING_PRODUCT_ID
+        ? null
+        : await this.findConfirmedCameCandidateMapping(CAME_ACCOUNT_ID, blingProductId);
+    const mappingMetadata = isRecord(confirmedLocalMapping?.metadata)
+      ? confirmedLocalMapping.metadata
+      : {};
+    const confirmedMapping = readRecordField(mappingMetadata, 'mapping') ?? {};
+    const parentProductCode =
+      readStringField(confirmedMapping, 'parentProductCode') ?? CAME_PILOT_PARENT_PRODUCT_CODE;
+    const derivativeProductCode =
+      readStringField(confirmedMapping, 'derivativeProductCode') ??
+      CAME_PILOT_DERIVATIVE_PRODUCT_CODE;
     const mediaRelationPath = CAME_IMAGE_DERIVATIVE_MEDIA_PROVIDER_PATH.replace(
       '{codigoProduto}',
-      CAME_PILOT_PARENT_PRODUCT_CODE,
-    ).replace('{codigo}', CAME_PILOT_DERIVATIVE_PRODUCT_CODE);
+      parentProductCode,
+    ).replace('{codigo}', derivativeProductCode);
     const parentMediaPath = CAME_IMAGE_PARENT_MEDIA_PROVIDER_PATH.replace(
       '{codigoProduto}',
-      CAME_PILOT_PARENT_PRODUCT_CODE,
+      parentProductCode,
     );
 
     const [parentVerification, derivativeVerification, rawProduct] = await Promise.all([
-      this.preflightParentProductRead(CAME_PILOT_PARENT_PRODUCT_CODE),
+      this.preflightParentProductRead(parentProductCode),
       this.readProductDerivativeVerification(
-        CAME_PILOT_PARENT_PRODUCT_CODE,
-        CAME_PILOT_DERIVATIVE_PRODUCT_CODE,
+        parentProductCode,
+        derivativeProductCode,
       ),
       this.blingProducts.getProductById(CAME_ACCOUNT_ID, blingProductId),
     ]);
 
     const rawImages = extractRawImages(rawProduct);
-    const imagePlan = this.buildCameImagePlan(rawProduct, rawImages, maxImages);
+    const imagePlan = this.buildCameImagePlan(rawProduct, rawImages, maxImages, {
+      parentProductCode,
+      derivativeProductCode,
+    });
     const selectedImage = imagePlan.selectedImages.at(0);
     const derivativeAllowed = this.config.cameImageAllowedDerivativeCodes.includes(
-      CAME_PILOT_DERIVATIVE_PRODUCT_CODE,
+      derivativeProductCode,
     );
-    const parentAllowed = this.config.cameImageAllowedParentCodes.includes(
-      CAME_PILOT_PARENT_PRODUCT_CODE,
-    );
+    const parentAllowed = this.config.cameImageAllowedParentCodes.includes(parentProductCode);
     const targetAllowed = targetScope === 'DERIVATIVE' ? derivativeAllowed : parentAllowed;
     const targetConfirmed =
       (input.confirmTargetScope === true || input.confirmDerivativeProductCode === true) &&
       (input.confirmedTargetScope === undefined || input.confirmedTargetScope === targetScope) &&
       (targetScope === 'DERIVATIVE'
-        ? input.confirmedDerivativeProductCode === CAME_PILOT_DERIVATIVE_PRODUCT_CODE
-        : input.confirmedParentProductCode === CAME_PILOT_PARENT_PRODUCT_CODE);
+        ? input.confirmedDerivativeProductCode === derivativeProductCode
+        : input.confirmedParentProductCode === parentProductCode);
 
     const selectedImageCanonicalKey = selectedImage?.canonicalKey ?? null;
     const idempotencyKey = selectedImageCanonicalKey
-      ? `${CAME_IMAGE_UPLOAD_SCOPE}:${CAME_ACCOUNT_ID}:${blingProductId}:${CAME_PILOT_PARENT_PRODUCT_CODE}:${CAME_PILOT_DERIVATIVE_PRODUCT_CODE}:${selectedImageCanonicalKey}`
+      ? `${CAME_IMAGE_UPLOAD_SCOPE}:${CAME_ACCOUNT_ID}:${blingProductId}:${parentProductCode}:${derivativeProductCode}:${selectedImageCanonicalKey}`
       : null;
     const existingImageIdempotency = idempotencyKey
       ? await this.database.idempotencyKey.findUnique({
@@ -3643,12 +3656,12 @@ export class CameCatalogPrepService {
       blingProductId,
       sourceBlingAccountId: CAME_ACCOUNT_ID,
       parentProduct: {
-        code: CAME_PILOT_PARENT_PRODUCT_CODE,
+        code: parentProductCode,
         found: parentVerification.found,
         providerPath: parentVerification.providerPath,
       },
       productDerivative: {
-        code: CAME_PILOT_DERIVATIVE_PRODUCT_CODE,
+        code: derivativeProductCode,
         found: derivativeVerification.found,
         providerPath: derivativeVerification.providerPath,
       },
@@ -3801,6 +3814,8 @@ export class CameCatalogPrepService {
       ...input,
       maxImages: 1,
     });
+    const parentProductCode = preflight.parentProduct.code;
+    const derivativeProductCode = preflight.productDerivative.code;
     const idempotencyKey = preflight.idempotencyPreview.key;
     const existingIdempotency = idempotencyKey
       ? await this.findCameImageUploadIdempotencyKey(idempotencyKey)
@@ -3862,8 +3877,8 @@ export class CameCatalogPrepService {
         lockedAt: new Date(),
         metadata: toOptionalPrismaJson({
           overallStatus: 'LOCKED_BEFORE_IMAGE_UPLOAD',
-          parentProductCode: CAME_PILOT_PARENT_PRODUCT_CODE,
-          derivativeProductCode: CAME_PILOT_DERIVATIVE_PRODUCT_CODE,
+          parentProductCode,
+          derivativeProductCode,
           selectedImage: preflight.imagePlan.selectedImages.at(0),
         }),
       },
@@ -3877,8 +3892,8 @@ export class CameCatalogPrepService {
         lockedAt: new Date(),
         metadata: toOptionalPrismaJson({
           overallStatus: 'LOCKED_BEFORE_IMAGE_UPLOAD',
-          parentProductCode: CAME_PILOT_PARENT_PRODUCT_CODE,
-          derivativeProductCode: CAME_PILOT_DERIVATIVE_PRODUCT_CODE,
+          parentProductCode,
+          derivativeProductCode,
           selectedImage: preflight.imagePlan.selectedImages.at(0),
         }),
       },
@@ -3893,7 +3908,10 @@ export class CameCatalogPrepService {
 
     try {
       const rawProduct = await this.blingProducts.getProductById(CAME_ACCOUNT_ID, blingProductId);
-      const executionCandidate = this.buildCameImageExecutionCandidate(rawProduct);
+      const executionCandidate = this.buildCameImageExecutionCandidate(rawProduct, {
+        parentProductCode,
+        derivativeProductCode,
+      });
       const downloaded = await downloadImageSourceForCame(executionCandidate.sourceUrl);
       const uploadPayload = {
         tipo: 6,
@@ -3938,8 +3956,8 @@ export class CameCatalogPrepService {
 
       relationResult = await this.magazordProducts.relateDerivativeMedia(
         CAME_ACCOUNT_ID,
-        CAME_PILOT_PARENT_PRODUCT_CODE,
-        CAME_PILOT_DERIVATIVE_PRODUCT_CODE,
+        parentProductCode,
+        derivativeProductCode,
         { midiaId: [normalizeProviderMediaIdForRelation(midiaId)] },
         { retryEnabled: false },
       );
@@ -3952,8 +3970,8 @@ export class CameCatalogPrepService {
           completedAt: new Date(),
           metadata: toOptionalPrismaJson({
             overallStatus: 'COMPLETED',
-            parentProductCode: CAME_PILOT_PARENT_PRODUCT_CODE,
-            derivativeProductCode: CAME_PILOT_DERIVATIVE_PRODUCT_CODE,
+            parentProductCode,
+            derivativeProductCode,
             selectedImage: preflight.imagePlan.selectedImages.at(0),
             upload: {
               status: 'SUCCESS',
@@ -3992,8 +4010,8 @@ export class CameCatalogPrepService {
           requestPayload: toOptionalPrismaJson({
             uploadProviderPath: uploadResult.providerPath,
             relationProviderPath: relationResult.providerPath,
-            parentProductCode: CAME_PILOT_PARENT_PRODUCT_CODE,
-            derivativeProductCode: CAME_PILOT_DERIVATIVE_PRODUCT_CODE,
+            parentProductCode,
+            derivativeProductCode,
             fileName: executionCandidate.filename,
           }),
           responsePayload: toOptionalPrismaJson({
@@ -4053,8 +4071,8 @@ export class CameCatalogPrepService {
           status: 'FAILED',
           metadata: toOptionalPrismaJson({
             overallStatus: errorCode,
-            parentProductCode: CAME_PILOT_PARENT_PRODUCT_CODE,
-            derivativeProductCode: CAME_PILOT_DERIVATIVE_PRODUCT_CODE,
+            parentProductCode,
+            derivativeProductCode,
             upload: uploadResult
               ? {
                   status: 'SUCCESS',
@@ -4084,8 +4102,8 @@ export class CameCatalogPrepService {
                   status: partialUploadCompleted ? (uncertain ? 'UNCERTAIN' : 'FAILED') : 'SKIPPED',
                   providerPath: CAME_IMAGE_DERIVATIVE_MEDIA_PROVIDER_PATH.replace(
                     '{codigoProduto}',
-                    CAME_PILOT_PARENT_PRODUCT_CODE,
-                  ).replace('{codigo}', CAME_PILOT_DERIVATIVE_PRODUCT_CODE),
+                    parentProductCode,
+                  ).replace('{codigo}', derivativeProductCode),
                   providerWritesPerformed: partialUploadCompleted,
                 },
             providerWritesPerformed,
@@ -4114,10 +4132,10 @@ export class CameCatalogPrepService {
             uploadProviderPath: CAME_IMAGE_MEDIA_UPLOAD_PROVIDER_PATH,
             relationProviderPath: CAME_IMAGE_DERIVATIVE_MEDIA_PROVIDER_PATH.replace(
               '{codigoProduto}',
-              CAME_PILOT_PARENT_PRODUCT_CODE,
-            ).replace('{codigo}', CAME_PILOT_DERIVATIVE_PRODUCT_CODE),
-            parentProductCode: CAME_PILOT_PARENT_PRODUCT_CODE,
-            derivativeProductCode: CAME_PILOT_DERIVATIVE_PRODUCT_CODE,
+              parentProductCode,
+            ).replace('{codigo}', derivativeProductCode),
+            parentProductCode,
+            derivativeProductCode,
           }),
           responsePayload: toOptionalPrismaJson({
             upload: uploadResult ? summarizeProviderMediaResponse(uploadResult.response) : null,
@@ -4166,7 +4184,18 @@ export class CameCatalogPrepService {
     }
   }
 
-  private buildCameImagePlan(rawProduct: unknown, rawImages: unknown[], maxImages: number) {
+  private buildCameImagePlan(
+    rawProduct: unknown,
+    rawImages: unknown[],
+    maxImages: number,
+    target: {
+      parentProductCode: string;
+      derivativeProductCode: string;
+    } = {
+      parentProductCode: CAME_PILOT_PARENT_PRODUCT_CODE,
+      derivativeProductCode: CAME_PILOT_DERIVATIVE_PRODUCT_CODE,
+    },
+  ) {
     const canonicalProduct = buildFallbackCanonicalProduct(CAME_ACCOUNT_ID, rawProduct);
     const mapped = rawImages.map((rawImage, index) => {
       try {
@@ -4175,7 +4204,7 @@ export class CameCatalogPrepService {
           {
             parentExternalId: canonicalProduct.externalId,
             parentSku: canonicalProduct.sku,
-            variationSku: CAME_PILOT_DERIVATIVE_PRODUCT_CODE,
+            variationSku: target.derivativeProductCode,
           },
           rawImage,
           index,
@@ -4194,7 +4223,11 @@ export class CameCatalogPrepService {
           source: 'BLING',
           urlPreview: sanitizeImageUrlForLogs(result.image.normalizedUrl),
           canonicalUrlPreview: sanitizeImageUrlForLogs(canonicalUrl),
-          filename: buildCameImageFilename(result.image.normalizedUrl, result.image.fileExtension),
+          filename: buildCameImageFilename(
+            result.image.normalizedUrl,
+            target.derivativeProductCode,
+            result.image.fileExtension,
+          ),
           mimeType: result.image.mimeType ?? null,
           width: result.image.width ?? null,
           height: result.image.height ?? null,
@@ -4202,8 +4235,8 @@ export class CameCatalogPrepService {
           isMain: result.image.isPrimary,
           canonicalKey: calculateImageSourceHash({
             target: 'DERIVATIVE',
-            parentProductCode: CAME_PILOT_PARENT_PRODUCT_CODE,
-            derivativeProductCode: CAME_PILOT_DERIVATIVE_PRODUCT_CODE,
+            parentProductCode: target.parentProductCode,
+            derivativeProductCode: target.derivativeProductCode,
             canonicalUrl,
             position: result.image.position,
           }).slice(0, 24),
@@ -4256,7 +4289,16 @@ export class CameCatalogPrepService {
     };
   }
 
-  private buildCameImageExecutionCandidate(rawProduct: unknown) {
+  private buildCameImageExecutionCandidate(
+    rawProduct: unknown,
+    target: {
+      parentProductCode: string;
+      derivativeProductCode: string;
+    } = {
+      parentProductCode: CAME_PILOT_PARENT_PRODUCT_CODE,
+      derivativeProductCode: CAME_PILOT_DERIVATIVE_PRODUCT_CODE,
+    },
+  ) {
     const rawImages = extractRawImages(rawProduct);
     const canonicalProduct = buildFallbackCanonicalProduct(CAME_ACCOUNT_ID, rawProduct);
     const candidates = rawImages
@@ -4266,7 +4308,7 @@ export class CameCatalogPrepService {
           {
             parentExternalId: canonicalProduct.externalId,
             parentSku: canonicalProduct.sku,
-            variationSku: CAME_PILOT_DERIVATIVE_PRODUCT_CODE,
+            variationSku: target.derivativeProductCode,
           },
           rawImage,
           index,
@@ -4275,7 +4317,11 @@ export class CameCatalogPrepService {
         return {
           sourceUrl: result.image.normalizedUrl,
           canonicalUrl,
-          filename: buildCameImageFilename(result.image.normalizedUrl, result.image.fileExtension),
+          filename: buildCameImageFilename(
+            result.image.normalizedUrl,
+            target.derivativeProductCode,
+            result.image.fileExtension,
+          ),
           position: result.image.position,
           isPrimary: result.image.isPrimary,
           privateNetwork: isPrivateNetworkImageUrl(result.image.normalizedUrl),
@@ -9973,11 +10019,11 @@ function canonicalizeImageUrlForIdempotency(url: string) {
   return parsed.toString();
 }
 
-function buildCameImageFilename(url: string, extension?: string) {
+function buildCameImageFilename(url: string, derivativeProductCode: string, extension?: string) {
   const parsed = new URL(url);
   const pathnameName = parsed.pathname.split('/').filter(Boolean).pop();
   if (pathnameName && /\.[a-z0-9]+$/i.test(pathnameName)) return pathnameName;
-  return `came-${CAME_PILOT_DERIVATIVE_PRODUCT_CODE}.${extension ?? 'jpg'}`;
+  return `came-${derivativeProductCode}.${extension ?? 'jpg'}`;
 }
 
 function isPrivateNetworkImageUrl(url: string) {

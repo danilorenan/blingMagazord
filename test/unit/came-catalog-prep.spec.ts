@@ -2613,6 +2613,83 @@ describe('CameCatalogPrepService', () => {
     expect(result.providerWritesPerformed).toBe(false);
   });
 
+  it('builds CAME image readiness for a mapped candidate without pilot derivative artifacts', async () => {
+    const productWithImages = realLikeCameProduct({
+      id: '16655152854',
+      codigo: 'vestido-gatinho fluflu cinza-03',
+      imagens: [
+        {
+          id: 'img-03',
+          url: 'https://cdn.example.com/produto/foto-sem-extensao?token=secret-token',
+          principal: true,
+          ordem: 0,
+        },
+      ],
+    });
+    const mapping = {
+      ...candidateMappingMetadata(),
+      parentProductCode: 'vgatinho-fluflu',
+      derivativeProductCode: 'vgatinho-fluflu-03',
+      sizeDerivationItemId: 10,
+      sizeValue: '3',
+      priceValue: 26.05,
+    };
+    const service = makeService({
+      products: {
+        listProducts: jest.fn(),
+        getProductById: jest.fn().mockResolvedValue(productWithImages),
+      },
+      config: {
+        cameImageAllowedDerivativeCodes: ['vgatinho-fluflu-03'],
+        cameImageMaxImages: 1,
+      },
+      existingCandidateMapping: {
+        id: 'mapping-local-03',
+        key: 'CAME_CANDIDATE_MAPPING:dd9ae29d-c7f2-46c0-b62f-15a98d9bbc66:16655152854:vgatinho-fluflu:vgatinho-fluflu-03',
+        status: 'COMPLETED',
+        completedAt: new Date('2026-05-29T12:00:00.000Z'),
+        createdAt: new Date('2026-05-29T12:00:00.000Z'),
+        updatedAt: new Date('2026-05-29T12:00:00.000Z'),
+        metadata: {
+          mappingStatus: 'CONFIRMED_LOCAL',
+          confirmedAt: '2026-05-29T12:00:00.000Z',
+          mapping,
+          idempotencyPreview: {
+            reusesPilotKeys: false,
+          },
+        },
+      },
+      magazordProducts: {
+        ...cameExistingCatalogProducts(),
+        findProductDerivativeByCode: jest.fn().mockResolvedValue({
+          found: false,
+          providerPath: '/api/v2/site/produto/vgatinho-fluflu/derivacao/vgatinho-fluflu-03',
+          statusCode: 404,
+        }),
+      },
+    });
+
+    const result = await service.getCameImageReadiness('16655152854', {
+      confirmedTargetScope: 'DERIVATIVE',
+      confirmTargetScope: true,
+      confirmedDerivativeProductCode: 'vgatinho-fluflu-03',
+      confirmDerivativeProductCode: true,
+    });
+    const serialized = JSON.stringify(result);
+
+    expect(result.requestPreview.relation.providerPath).toBe(
+      '/api/v2/site/produto/vgatinho-fluflu/derivacao/vgatinho-fluflu-03/midia',
+    );
+    expect(result.idempotencyPreview.key).toContain('16655152854');
+    expect(result.idempotencyPreview.key).toContain('vgatinho-fluflu-03');
+    expect(result.imagePlan.selectedImages[0].filename).toBe('came-vgatinho-fluflu-03.jpg');
+    expect(result.payloadPreview?.upload.nomeArquivo).toBe('came-vgatinho-fluflu-03.jpg');
+    expect(serialized).not.toContain('vgatinho-fluflu-04');
+    expect(serialized).not.toContain('16654503584');
+    expect(serialized).not.toContain('secret-token');
+    expect(result.providerWritesPerformed).toBe(false);
+  });
+
   it('blocks CAME image readiness when Bling has no source images', async () => {
     const service = makeService({
       products: {
