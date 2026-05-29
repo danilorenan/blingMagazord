@@ -2205,3 +2205,35 @@ A idempotencia da imagem separa as fases de upload e vinculo. Se o upload for ac
 
 Nenhuma imagem foi enviada nesta etapa. A janela real futura deve ser propria para imagem,
 com uma flag real por vez, sem preco/estoque/sync em massa juntos.
+
+## Dashboard lifecycle status CAME
+
+Endpoint read-only criado para revisar o piloto sem depender de muitos curls separados:
+
+- `GET /admin/came-catalog/bling-products/:blingProductId/lifecycle-status`
+
+O endpoint consolida, em uma unica resposta:
+
+- Produto Pai, Produto Derivacao, Preco, Estoque e Imagem.
+- Idempotencias e SyncLogs de cada etapa.
+- Flags reais atuais e allowlists configuradas.
+- Blockers, warnings e `providerReadWarnings`.
+- Evidencias da tentativa antiga de estoque resolvida como codigo legado.
+- `guardStatus` dos fluxos reais, sem chamar os executes.
+- `overallStatus` e proxima acao recomendada.
+
+Status agregados:
+
+- `COMPLETED`: todas as etapas tem evidencia provider/local concluida e sem warnings.
+- `COMPLETED_WITH_WARNINGS`: etapas concluidas, mas ha warning operacional, como tentativa antiga de estoque legado.
+- `PARTIAL`: alguma etapa concluiu e alguma ainda requer revisao.
+- `NOT_STARTED`: nenhuma etapa tem evidencia suficiente.
+- `UNKNOWN`: leituras ficaram indisponiveis e nao ha evidencia suficiente para classificar.
+
+Interpretacao operacional:
+
+- `blockers` sao problemas criticos que impedem avancar.
+- `warnings` sao avisos que nao invalidam o piloto concluido.
+- `providerReadWarnings` indicam falha/transitoriedade em GET provider; o endpoint pode usar idempotencia `COMPLETED` e SyncLog `SUCCESS` como evidencia local.
+
+Esse dashboard e somente leitura. Ele nao substitui `readiness`/`preflight` antes de janelas reais futuras e nao autoriza repetir escrita para o mesmo produto. Para o piloto `vgatinho-fluflu-04`, a proxima acao recomendada e nao executar novamente e selecionar novo produto ou preparar generalizacao controlada.

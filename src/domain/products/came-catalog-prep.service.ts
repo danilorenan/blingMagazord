@@ -2881,6 +2881,252 @@ export class CameCatalogPrepService {
     };
   }
 
+  async getCameLifecycleStatus(blingProductId: string) {
+    const report = await this.getFinalPilotReport(blingProductId);
+    const priceItem = readFirstProviderDataItem(report.price.readResponse);
+    const stockItem = readFirstProviderDataItem(report.stock.stockRead.response);
+    const movementItem = readFirstProviderDataItem(report.stock.movementsRead.response);
+    const imageItem = readFirstProviderDataItem(report.image.verification.responseSummary);
+    const providerReadWarnings = report.warnings.filter((warning) =>
+      warning.startsWith('CAME_FINAL_'),
+    );
+    const warnings = Array.from(
+      new Set([
+        ...report.warnings,
+        ...providerReadWarnings.map((warning) => `${warning}_FALLBACK_LOCAL_EVIDENCE_USED`),
+      ]),
+    );
+    const allRealFlagsDisabled = Object.values(report.finalFlags).every((flag) => !flag);
+    const stageStatuses = {
+      parentProduct: readLifecycleStageStatus(report.parentProduct.completionEvidence),
+      productDerivative: readLifecycleStageStatus(report.productDerivative.completionEvidence),
+      price: readLifecycleStageStatus(report.price.completionEvidence),
+      stock: readLifecycleStageStatus(report.stock.completionEvidence),
+      image: readLifecycleStageStatus(report.image.completionEvidence),
+    };
+    const completedStages = Object.values(stageStatuses).filter((status) =>
+      status.startsWith('COMPLETED'),
+    ).length;
+    const overallStatus =
+      completedStages === Object.keys(stageStatuses).length
+        ? warnings.length > 0
+          ? 'COMPLETED_WITH_WARNINGS'
+          : 'COMPLETED'
+        : completedStages > 0
+          ? 'PARTIAL'
+          : providerReadWarnings.length > 0
+            ? 'UNKNOWN'
+            : 'NOT_STARTED';
+
+    return {
+      statusType: 'CAME_LIFECYCLE_STATUS',
+      generatedAt: report.generatedAt,
+      source: 'FINAL_PILOT_REPORT_READ_ONLY_PROVIDER_GETS_AND_LOCAL_AUDIT',
+      blingProductId,
+      sourceBlingAccountId: CAME_ACCOUNT_ID,
+      parentProduct: {
+        code: report.parentProduct.code,
+        status: stageStatuses.parentProduct,
+        found: report.parentProduct.verification.found,
+        providerPath: report.parentProduct.verification.providerPath,
+        idempotencyKey: report.parentProduct.idempotencyKey,
+        idempotencyStatus: report.parentProduct.idempotencySummary?.status ?? null,
+        syncLogId: report.parentProduct.syncLogSummary?.id ?? null,
+        syncLogStatus: report.parentProduct.syncLogSummary?.status ?? null,
+        evidence: report.parentProduct.completionEvidence,
+        blockers: [],
+        warnings: report.parentProduct.verification.errorCode
+          ? ['CAME_LIFECYCLE_PARENT_PROVIDER_READ_WARNING']
+          : [],
+      },
+      productDerivative: {
+        parentProductCode: report.productDerivative.parentProductCode,
+        code: report.productDerivative.code,
+        status: stageStatuses.productDerivative,
+        found: report.productDerivative.verification.found,
+        linked: report.productDerivative.verification.found,
+        providerPath: report.productDerivative.verification.providerPath,
+        idempotencyKey: report.productDerivative.idempotencyKey,
+        idempotencyStatus: report.productDerivative.idempotencySummary?.status ?? null,
+        syncLogId: report.productDerivative.syncLogSummary?.id ?? null,
+        syncLogStatus: report.productDerivative.syncLogSummary?.status ?? null,
+        evidence: report.productDerivative.completionEvidence,
+        blockers: [],
+        warnings: report.productDerivative.verification.errorCode
+          ? ['CAME_LIFECYCLE_DERIVATIVE_PROVIDER_READ_WARNING']
+          : [],
+      },
+      price: {
+        productCode: report.price.derivativeProductCode,
+        status: stageStatuses.price,
+        tabelaPreco: report.price.expected.tabelaPreco,
+        tabelaNome: report.price.expected.tabelaNome,
+        expectedPrice: report.price.expected.precoVenda,
+        observedPrice:
+          readNumberField(priceItem, 'precoVenda') ??
+          numberFromString(readStringField(priceItem, 'precoVenda')) ??
+          null,
+        found: report.price.completionEvidence.providerReadFound,
+        providerPath: report.price.readProviderPath,
+        readStatusCode: report.price.readStatusCode,
+        readSummary: report.price.readSummary,
+        idempotencyKey: report.price.idempotencyKey,
+        idempotencyStatus: report.price.idempotencySummary?.status ?? null,
+        syncLogId: report.price.syncLogSummary?.id ?? null,
+        syncLogStatus: report.price.syncLogSummary?.status ?? null,
+        evidence: report.price.completionEvidence,
+        blockers: [],
+        warnings: report.price.readDiagnostic ? ['CAME_LIFECYCLE_PRICE_READ_WARNING'] : [],
+      },
+      stock: {
+        productCode: report.stock.derivativeProductCode,
+        status: stageStatuses.stock,
+        depositId: report.stock.depositId,
+        expectedQuantity: report.stock.expectedMovement.quantidade,
+        quantidadeFisica: readNumberField(stockItem, 'quantidadeFisica') ?? null,
+        quantidadeDisponivelVenda: readNumberField(stockItem, 'quantidadeDisponivelVenda') ?? null,
+        movementId:
+          readNumberField(movementItem, 'id') ??
+          readNumberField(movementItem, 'codigo') ??
+          readStringField(movementItem, 'id') ??
+          null,
+        tipo: report.stock.expectedMovement.tipo,
+        tipoOperacao: report.stock.expectedMovement.tipoOperacao,
+        origemMovimento: report.stock.expectedMovement.origemMovimento,
+        stockProviderPath: report.stock.stockRead.providerPath,
+        movementProviderPath: report.stock.movementsRead.providerPath,
+        stockReadSummary: report.stock.stockRead.responseSummary,
+        movementReadSummary: report.stock.movementsRead.responseSummary,
+        idempotencyKey: report.stock.idempotencyKey,
+        idempotencyStatus: report.stock.idempotencySummary?.status ?? null,
+        syncLogId: report.stock.syncLogSummary?.id ?? null,
+        syncLogStatus: report.stock.syncLogSummary?.status ?? null,
+        legacyUncertainAttempt: {
+          idempotencyKey: report.legacyUncertainStockAttempt.idempotencyKey,
+          status: report.legacyUncertainStockAttempt.preservedStatus,
+          syncLogId: report.legacyUncertainStockAttempt.syncLogSummary?.id ?? null,
+          syncLogStatus: report.legacyUncertainStockAttempt.syncLogSummary?.status ?? null,
+          warning: report.legacyUncertainStockAttempt.warning,
+          localResolution: report.legacyUncertainStockAttempt.localResolution,
+        },
+        evidence: report.stock.completionEvidence,
+        blockers: [],
+        warnings: [
+          ...(report.stock.stockRead.diagnostic ? ['CAME_LIFECYCLE_STOCK_READ_WARNING'] : []),
+          ...(report.stock.movementsRead.diagnostic
+            ? ['CAME_LIFECYCLE_STOCK_MOVEMENTS_READ_WARNING']
+            : []),
+          ...(report.legacyUncertainStockAttempt.warning
+            ? [report.legacyUncertainStockAttempt.warning]
+            : []),
+        ],
+      },
+      image: {
+        target: 'DERIVATIVE',
+        parentProductCode: report.image.parentProductCode,
+        derivativeProductCode: report.image.derivativeProductCode,
+        status: stageStatuses.image,
+        found: report.image.verification.found,
+        linked: report.image.verification.linked,
+        midiaId:
+          readNumberField(imageItem, 'midia') ??
+          readNumberField(imageItem, 'midiaId') ??
+          readStringField(imageItem, 'midia') ??
+          null,
+        arquivo:
+          readStringField(imageItem, 'nome') ??
+          readStringField(imageItem, 'arquivo') ??
+          readStringField(imageItem, 'nomeArquivo') ??
+          null,
+        principal: readBooleanField(imageItem, 'principal') ?? null,
+        uploadProviderPath: report.image.uploadProviderPath,
+        relationProviderPath: report.image.relationProviderPath,
+        verificationProviderPath: report.image.verification.providerPath,
+        idempotencyKey: report.image.idempotencyKey,
+        idempotencyStatus: report.image.idempotencySummary?.status ?? null,
+        syncLogId: report.image.syncLogSummary?.id ?? null,
+        syncLogStatus: report.image.syncLogSummary?.status ?? null,
+        evidence: report.image.completionEvidence,
+        blockers: [],
+        warnings: [],
+      },
+      flags: report.finalFlags,
+      allowlists: {
+        cameParentProductAllowedCodes: this.config.cameParentProductAllowedCodes,
+        cameProductDerivativeAllowedCodes: this.config.cameProductDerivativeAllowedCodes,
+        camePriceAllowedDerivativeCodes: this.config.camePriceAllowedDerivativeCodes,
+        cameStockMovementAllowedDerivativeCodes:
+          this.config.cameStockMovementAllowedDerivativeCodes,
+        cameStockMovementAllowedDepositIds: this.config.cameStockMovementAllowedDepositIds,
+        cameStockMovementAllowedOriginMovements:
+          this.config.cameStockMovementAllowedOriginMovements,
+        cameImageAllowedDerivativeCodes: this.config.cameImageAllowedDerivativeCodes,
+        cameImageAllowedParentCodes: this.config.cameImageAllowedParentCodes,
+      },
+      idempotency: {
+        parentProduct: {
+          key: report.parentProduct.idempotencyKey,
+          status: report.parentProduct.idempotencySummary?.status ?? null,
+        },
+        productDerivative: {
+          key: report.productDerivative.idempotencyKey,
+          status: report.productDerivative.idempotencySummary?.status ?? null,
+        },
+        price: {
+          key: report.price.idempotencyKey,
+          status: report.price.idempotencySummary?.status ?? null,
+        },
+        stock: {
+          key: report.stock.idempotencyKey,
+          status: report.stock.idempotencySummary?.status ?? null,
+        },
+        image: {
+          key: report.image.idempotencyKey,
+          status: report.image.idempotencySummary?.status ?? null,
+        },
+        legacyStockAttempt: {
+          key: report.legacyUncertainStockAttempt.idempotencyKey,
+          status: report.legacyUncertainStockAttempt.preservedStatus,
+        },
+      },
+      syncLogs: {
+        parentProduct: report.parentProduct.syncLogSummary,
+        productDerivative: report.productDerivative.syncLogSummary,
+        price: report.price.syncLogSummary,
+        stock: report.stock.syncLogSummary,
+        image: report.image.syncLogSummary,
+        legacyStockAttempt: report.legacyUncertainStockAttempt.syncLogSummary,
+      },
+      readiness: {
+        parentProductCompleted: stageStatuses.parentProduct.startsWith('COMPLETED'),
+        productDerivativeCompleted: stageStatuses.productDerivative.startsWith('COMPLETED'),
+        priceCompleted: stageStatuses.price.startsWith('COMPLETED'),
+        stockCompleted: stageStatuses.stock.startsWith('COMPLETED'),
+        imageCompleted: stageStatuses.image.startsWith('COMPLETED'),
+        allRealFlagsDisabled,
+      },
+      guardStatus: report.guardStatus,
+      history: {
+        legacyUncertainStockAttempt: report.legacyUncertainStockAttempt,
+      },
+      securityPosture: {
+        readOnlyEndpoint: true,
+        providerWritesExecutedByThisEndpoint: false,
+        allRealFlagsDisabled,
+        executeEndpointsExpectedToBlock: true,
+        signedUrlsOmitted: true,
+      },
+      blockers: [],
+      warnings,
+      providerReadWarnings,
+      overallStatus,
+      nextRecommendedAction:
+        'Piloto CAME concluido. Nao executar novamente para este produto. Proximo passo: selecionar novo produto ou preparar generalizacao controlada.',
+      writesPerformed: false,
+      providerWritesPerformed: false,
+    };
+  }
+
   async getCameImageReadiness(blingProductId: string, input: CameImagePreflightInput = {}) {
     const account = await this.findCameAccount();
     const targetScope = input.confirmedTargetScope ?? 'DERIVATIVE';
@@ -8152,6 +8398,50 @@ function buildCamePilotCompletionEvidence(
           ? 'LOCAL_AUDIT_COMPLETED_PROVIDER_READ_DIAGNOSTIC'
           : 'INCOMPLETE_OR_REQUIRES_REVIEW',
   };
+}
+
+function readLifecycleStageStatus(completionEvidence: unknown): string {
+  const operationalStatus = readStringField(completionEvidence, 'operationalStatus');
+  if (operationalStatus === 'PROVIDER_READ_AND_LOCAL_AUDIT_COMPLETED') return 'COMPLETED';
+  if (operationalStatus === 'LOCAL_AUDIT_COMPLETED_PROVIDER_READ_DIAGNOSTIC') {
+    return 'COMPLETED_WITH_PROVIDER_READ_WARNING';
+  }
+  if (
+    readBooleanField(completionEvidence, 'idempotencyCompleted') === true &&
+    readBooleanField(completionEvidence, 'syncLogSucceeded') === true
+  ) {
+    return 'COMPLETED_WITH_LOCAL_EVIDENCE';
+  }
+  return 'INCOMPLETE_OR_REQUIRES_REVIEW';
+}
+
+function readFirstProviderDataItem(response: unknown): Record<string, unknown> | null {
+  const directData = readUnknownField(response, 'data');
+  if (Array.isArray(directData) && isRecord(directData[0])) return directData[0];
+  if (isRecord(directData)) {
+    const nestedItems = readArrayField(directData, 'items');
+    if (nestedItems && isRecord(nestedItems[0])) return nestedItems[0];
+    return directData;
+  }
+
+  const directItems = readArrayField(response, 'items');
+  if (directItems && isRecord(directItems[0])) return directItems[0];
+
+  const dataPreview = readUnknownField(response, 'dataPreview');
+  if (Array.isArray(dataPreview) && isRecord(dataPreview[0])) return dataPreview[0];
+  if (isRecord(dataPreview)) {
+    const previewItems = readArrayField(dataPreview, 'items');
+    if (previewItems && isRecord(previewItems[0])) return previewItems[0];
+  }
+
+  return null;
+}
+
+function numberFromString(value: string | undefined): number | undefined {
+  if (!value) return undefined;
+  const normalized = value.replace(',', '.');
+  const parsed = Number(normalized);
+  return Number.isFinite(parsed) ? parsed : undefined;
 }
 
 function buildStockLegacyAuditEvidence(input: {

@@ -10,6 +10,7 @@ Data local: 2026-05-29.
 - [x] Estoque no deposito `251` movimentado uma unica vez, verificado e com idempotencia `COMPLETED`.
 - [x] Tentativa antiga de estoque no codigo legado permanece `FAILED` e auditada como legado.
 - [x] Relatorio final read-only criado em `GET /admin/came-catalog/bling-products/16654503584/final-pilot-report`.
+- [x] Dashboard lifecycle read-only criado em `GET /admin/came-catalog/bling-products/16654503584/lifecycle-status`.
 - [x] Snapshot final criado em `docs/reports/came-pilot-vgatinho-fluflu-04-final-report.md`.
 
 ## Flags e allowlists
@@ -62,6 +63,7 @@ npm run test:e2e -- --runTestsByPath test/e2e/came-catalog-admin.e2e-spec.ts
 npm run test -- --runTestsByPath test/unit/config-validation.spec.ts
 curl.exe -s "http://localhost:3000/health"
 curl.exe -s "http://localhost:3000/admin/came-catalog/bling-products/16654503584/final-pilot-report" -H "x-admin-api-key: SUA_CHAVE_ADMIN"
+curl.exe -s "http://localhost:3000/admin/came-catalog/bling-products/16654503584/lifecycle-status" -H "x-admin-api-key: SUA_CHAVE_ADMIN"
 ```
 
 ## Sugestao de commit

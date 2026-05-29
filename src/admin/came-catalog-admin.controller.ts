@@ -367,6 +367,11 @@ export class CameCatalogAdminController {
     return this.cameCatalog.getFinalPilotReport(blingProductId);
   }
 
+  @Get('bling-products/:blingProductId/lifecycle-status')
+  getCameLifecycleStatus(@Param('blingProductId') blingProductId: string) {
+    return this.cameCatalog.getCameLifecycleStatus(blingProductId);
+  }
+
   @Get('bling-products/:blingProductId/image/readiness')
   getCameImageReadiness(@Param('blingProductId') blingProductId: string) {
     return this.cameCatalog.getCameImageReadiness(blingProductId);

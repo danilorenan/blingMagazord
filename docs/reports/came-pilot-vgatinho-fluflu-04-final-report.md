@@ -100,7 +100,7 @@ CAME_PRODUCT_REAL_ENABLED=false
 
 ## Confirmacoes negativas
 
-- Imagem nao foi enviada.
+- Imagem foi enviada e vinculada somente na etapa propria de imagem, sem repeticao.
 - Sync em massa nao foi executado.
 - Nenhum retry foi feito nas janelas reais.
 - Produto Pai nao foi criado/alterado novamente depois da etapa dele.
@@ -117,6 +117,7 @@ CAME_PRODUCT_REAL_ENABLED=false
 ## Proximos passos
 
 1. Rodar `GET /admin/came-catalog/bling-products/16654503584/final-pilot-report` para obter o relatorio read-only vivo.
-2. Confirmar que todos os endpoints `execute-real-controlled` bloqueiam com as flags false e idempotencias concluidas.
-3. Manter as flags reais desligadas.
-4. Planejar imagem, sync em massa e generalizacao em etapas separadas.
+2. Rodar `GET /admin/came-catalog/bling-products/16654503584/lifecycle-status` para revisar o dashboard agregado do lifecycle.
+3. Confirmar que todos os endpoints `execute-real-controlled` bloqueiam com as flags false e idempotencias concluidas.
+4. Manter as flags reais desligadas.
+5. Planejar sync em massa e generalizacao em etapas separadas.

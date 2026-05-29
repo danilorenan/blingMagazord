@@ -594,6 +594,64 @@ describe('CAME catalog admin e2e', () => {
       writesPerformed: false,
       providerWritesPerformed: false,
     }),
+    getCameLifecycleStatus: jest.fn().mockResolvedValue({
+      statusType: 'CAME_LIFECYCLE_STATUS',
+      blingProductId: '16654503584',
+      parentProduct: {
+        code: 'vgatinho-fluflu',
+        status: 'COMPLETED',
+        found: true,
+        idempotencyStatus: 'COMPLETED',
+        syncLogStatus: 'SUCCESS',
+      },
+      productDerivative: {
+        code: 'vgatinho-fluflu-04',
+        status: 'COMPLETED',
+        found: true,
+        idempotencyStatus: 'COMPLETED',
+        syncLogStatus: 'SUCCESS',
+      },
+      price: {
+        productCode: 'vgatinho-fluflu-04',
+        status: 'COMPLETED',
+        tabelaPreco: 1,
+        observedPrice: 26.05,
+        idempotencyStatus: 'COMPLETED',
+        syncLogStatus: 'SUCCESS',
+      },
+      stock: {
+        productCode: 'vgatinho-fluflu-04',
+        status: 'COMPLETED',
+        depositId: 251,
+        quantidadeFisica: 1,
+        quantidadeDisponivelVenda: 1,
+        movementId: 42445270,
+        idempotencyStatus: 'COMPLETED',
+        syncLogStatus: 'SUCCESS',
+      },
+      image: {
+        target: 'DERIVATIVE',
+        status: 'COMPLETED',
+        found: true,
+        linked: true,
+        midiaId: 476351,
+        idempotencyStatus: 'COMPLETED',
+        syncLogStatus: 'SUCCESS',
+      },
+      flags: {
+        cameParentProductRealEnabled: false,
+        cameProductDerivativeRealEnabled: false,
+        camePriceRealEnabled: false,
+        cameStockMovementRealEnabled: false,
+        cameImageRealEnabled: false,
+        cameProductRealEnabled: false,
+      },
+      blockers: [],
+      warnings: ['CAME_STOCK_PREVIOUS_UNCERTAIN_ATTEMPT_RESOLVED_AS_LEGACY_CODE'],
+      overallStatus: 'COMPLETED_WITH_WARNINGS',
+      writesPerformed: false,
+      providerWritesPerformed: false,
+    }),
     getCameImageReadiness: jest.fn().mockResolvedValue({
       readinessType: 'CAME_IMAGE_READINESS',
       blingProductId: '16654503584',
@@ -1757,6 +1815,37 @@ describe('CAME catalog admin e2e', () => {
       providerWritesPerformed: false,
     });
     expect(cameCatalog.getFinalPilotReport).toHaveBeenCalledWith('16654503584');
+  });
+
+  it('returns CAME lifecycle status as a read-only dashboard aggregate', async () => {
+    const response = await request(app.getHttpServer())
+      .get('/admin/came-catalog/bling-products/16654503584/lifecycle-status')
+      .expect(200);
+
+    expect(response.body.data).toMatchObject({
+      statusType: 'CAME_LIFECYCLE_STATUS',
+      overallStatus: 'COMPLETED_WITH_WARNINGS',
+      parentProduct: { status: 'COMPLETED', idempotencyStatus: 'COMPLETED' },
+      productDerivative: { status: 'COMPLETED', idempotencyStatus: 'COMPLETED' },
+      price: { status: 'COMPLETED', idempotencyStatus: 'COMPLETED' },
+      stock: { status: 'COMPLETED', idempotencyStatus: 'COMPLETED' },
+      image: { status: 'COMPLETED', idempotencyStatus: 'COMPLETED' },
+      flags: {
+        cameParentProductRealEnabled: false,
+        cameProductDerivativeRealEnabled: false,
+        camePriceRealEnabled: false,
+        cameStockMovementRealEnabled: false,
+        cameImageRealEnabled: false,
+        cameProductRealEnabled: false,
+      },
+      blockers: [],
+      writesPerformed: false,
+      providerWritesPerformed: false,
+    });
+    expect(response.body.data.warnings).toContain(
+      'CAME_STOCK_PREVIOUS_UNCERTAIN_ATTEMPT_RESOLVED_AS_LEGACY_CODE',
+    );
+    expect(cameCatalog.getCameLifecycleStatus).toHaveBeenCalledWith('16654503584');
   });
 
   it('returns CAME image readiness without provider writes', async () => {
