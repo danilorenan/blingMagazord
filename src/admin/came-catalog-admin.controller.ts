@@ -114,6 +114,34 @@ const CameImagePreflightSchema = z.object({
   confirmationPhrase: z.string().trim().optional(),
 });
 
+const CameCandidateMappingSchema = z.object({
+  confirmedParentProductCode: z.string().trim().min(1).optional(),
+  confirmedDerivativeProductCode: z.string().trim().min(1).optional(),
+  confirmCodes: z.coerce.boolean().optional(),
+  confirmedName: z.string().trim().min(1).optional(),
+  confirmedBrandId: z.coerce.number().int().positive().optional(),
+  confirmedCategoryId: z.coerce.number().int().positive().optional(),
+  confirmedStoreId: z.coerce.number().int().positive().optional(),
+  confirmedType: z.coerce.number().int().positive().optional(),
+  confirmedOriginFiscal: z.coerce.number().int().nonnegative().optional(),
+  confirmedSizeDerivationId: z.coerce.number().int().positive().optional(),
+  confirmedColorDerivationId: z.coerce.number().int().positive().optional(),
+  confirmedSizeDerivationItemId: z.coerce.number().int().positive().optional(),
+  confirmedColorDerivationItemId: z.coerce.number().int().positive().optional(),
+  confirmedSizeValue: z.string().trim().min(1).optional(),
+  confirmedColorValue: z.string().trim().min(1).optional(),
+  confirmedPriceTableId: z.coerce.number().int().positive().optional(),
+  confirmedPrice: z.coerce.number().positive().optional(),
+  confirmedStockDepositId: z.coerce.number().int().positive().optional(),
+  confirmedStockQuantity: z.coerce.number().positive().optional(),
+  confirmedStockType: z.coerce.number().int().positive().optional(),
+  confirmedStockOperationType: z.coerce.number().int().nonnegative().optional(),
+  confirmedStockOriginMovement: z.coerce.number().int().nonnegative().optional(),
+  confirmedImageTarget: z.enum(['PARENT', 'DERIVATIVE', 'NONE']).optional(),
+  allowReplaceExistingMapping: z.coerce.boolean().optional(),
+  confirmationPhrase: z.string().trim().optional(),
+});
+
 const ProductRealControlledSchema = z.object({
   confirmedDerivativeCode: z.string().trim().min(1).optional(),
   confirmDerivativeCode: z.coerce.boolean().optional(),
@@ -370,6 +398,29 @@ export class CameCatalogAdminController {
   @Get('bling-products/:blingProductId/lifecycle-status')
   getCameLifecycleStatus(@Param('blingProductId') blingProductId: string) {
     return this.cameCatalog.getCameLifecycleStatus(blingProductId);
+  }
+
+  @Get('bling-products/:blingProductId/candidate-readiness')
+  getCameCandidateReadiness(@Param('blingProductId') blingProductId: string) {
+    return this.cameCatalog.getCameCandidateReadiness(blingProductId);
+  }
+
+  @Post('bling-products/:blingProductId/candidate-mapping/validate')
+  validateCameCandidateMapping(
+    @Param('blingProductId') blingProductId: string,
+    @Body() body: unknown,
+  ) {
+    const parsed = parseInput(CameCandidateMappingSchema, body ?? {});
+    return this.cameCatalog.validateCameCandidateMapping(blingProductId, parsed);
+  }
+
+  @Post('bling-products/:blingProductId/candidate-mapping/confirm-local')
+  confirmCameCandidateMappingLocal(
+    @Param('blingProductId') blingProductId: string,
+    @Body() body: unknown,
+  ) {
+    const parsed = parseInput(CameCandidateMappingSchema, body ?? {});
+    return this.cameCatalog.confirmCameCandidateMappingLocal(blingProductId, parsed);
   }
 
   @Get('bling-products/:blingProductId/image/readiness')

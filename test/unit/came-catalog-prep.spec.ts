@@ -3759,6 +3759,114 @@ describe('CameCatalogPrepService', () => {
     });
     expect(JSON.stringify(result)).not.toContain('secret');
   });
+
+  it('validates a confirmed candidate mapping without provider writes', async () => {
+    const { service, database, magazordProducts } = makeServiceWithMocks();
+
+    const result = await service.validateCameCandidateMapping('999999999', {
+      ...candidateMappingInput(),
+      confirmationPhrase: 'I_UNDERSTAND_THIS_ONLY_VALIDATES_CAME_MAPPING',
+    });
+
+    expect(result).toMatchObject({
+      validationType: 'CAME_CANDIDATE_MAPPING_VALIDATE',
+      blingProductId: '999999999',
+      camePlanPreview: {
+        mappingStatus: 'VALIDATED_LOCAL',
+        proposedParentProductCode: 'segundo-produto-came',
+        proposedDerivativeProductCode: 'segundo-produto-came-04',
+      },
+      blockers: [],
+      writesPerformed: false,
+      providerWritesPerformed: false,
+    });
+    expect(result.idempotencyPreview.reusesPilotKeys).toBe(false);
+    expect(database.idempotencyKey.upsert).not.toHaveBeenCalled();
+    expect(magazordProducts.createSimpleProduct).not.toHaveBeenCalled();
+  });
+
+  it('blocks candidate mapping that reuses pilot codes for another Bling product', async () => {
+    const service = makeService();
+
+    const result = await service.validateCameCandidateMapping('999999999', {
+      ...candidateMappingInput(),
+      confirmedParentProductCode: 'vgatinho-fluflu',
+      confirmedDerivativeProductCode: 'vgatinho-fluflu-04',
+      confirmationPhrase: 'I_UNDERSTAND_THIS_ONLY_VALIDATES_CAME_MAPPING',
+    });
+
+    expect(result.blockers).toContain('CAME_CANDIDATE_CANNOT_REUSE_PILOT_CODES');
+    expect(result.providerWritesPerformed).toBe(false);
+  });
+
+  it('confirms candidate mapping with local idempotency metadata only', async () => {
+    const { service, database, magazordProducts } = makeServiceWithMocks();
+
+    const result = await service.confirmCameCandidateMappingLocal('999999999', {
+      ...candidateMappingInput(),
+      confirmationPhrase:
+        'I_UNDERSTAND_THIS_ONLY_SAVES_LOCAL_MAPPING_AND_DOES_NOT_CREATE_MAGAZORD_PRODUCTS',
+    });
+
+    expect(result).toMatchObject({
+      confirmationType: 'CAME_CANDIDATE_MAPPING_CONFIRM_LOCAL',
+      mappingStatus: 'CONFIRMED_LOCAL',
+      writesPerformed: true,
+      providerWritesPerformed: false,
+    });
+    expect(database.idempotencyKey.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          accountId_scope_key: expect.objectContaining({
+            scope: 'CAME_CANDIDATE_MAPPING',
+          }),
+        },
+        create: expect.objectContaining({
+          entity: 'CAME_CANDIDATE_MAPPING',
+          entityId: '999999999',
+          status: 'COMPLETED',
+        }),
+      }),
+    );
+    expect(magazordProducts.createSimpleProduct).not.toHaveBeenCalled();
+  });
+
+  it('uses confirmed local mapping in candidate readiness', async () => {
+    const service = makeService({
+      existingCandidateMapping: {
+        id: 'mapping-local-1',
+        key: 'CAME_CANDIDATE_MAPPING:dd9ae29d-c7f2-46c0-b62f-15a98d9bbc66:999999999:segundo-produto-came:segundo-produto-came-04',
+        status: 'COMPLETED',
+        completedAt: new Date('2026-05-29T12:00:00.000Z'),
+        createdAt: new Date('2026-05-29T12:00:00.000Z'),
+        updatedAt: new Date('2026-05-29T12:00:00.000Z'),
+        metadata: {
+          mappingStatus: 'CONFIRMED_LOCAL',
+          confirmedAt: '2026-05-29T12:00:00.000Z',
+          mapping: candidateMappingMetadata(),
+          idempotencyPreview: {
+            reusesPilotKeys: false,
+          },
+        },
+      },
+    });
+
+    const result = await service.getCameCandidateReadiness('999999999');
+
+    expect(result).toMatchObject({
+      candidateStatus: 'MAPPING_CONFIRMED_READY_FOR_PREFLIGHT',
+      mappingStatus: 'CONFIRMED_LOCAL',
+      blockers: [],
+      writesPerformed: false,
+      providerWritesPerformed: false,
+    });
+    expect(result.steps.parentProduct.payloadPreview).toMatchObject({
+      codigo: 'segundo-produto-came',
+    });
+    expect(result.steps.productDerivative.payloadPreview).toMatchObject({
+      codigo: 'segundo-produto-came-04',
+    });
+  });
 });
 
 function makeService(overrides: Parameters<typeof makeServiceWithMocks>[0] = {}) {
@@ -3808,6 +3916,7 @@ function makeServiceWithMocks(
     existingProductExecution?: unknown;
     existingProductUncertainSyncLog?: unknown;
     existingIdempotencyKey?: unknown;
+    existingCandidateMapping?: unknown;
     config?: Partial<{
       blingRealReadEnabled: boolean;
       magazordRealSyncEnabled: boolean;
@@ -3882,6 +3991,7 @@ function makeServiceWithMocks(
     },
     idempotencyKey: {
       findUnique: jest.fn().mockResolvedValue(overrides.existingIdempotencyKey ?? null),
+      findFirst: jest.fn().mockResolvedValue(overrides.existingCandidateMapping ?? null),
       update: jest.fn().mockImplementation(({ data }) =>
         Promise.resolve({
           id: 'idempotency-1',
@@ -4159,6 +4269,61 @@ function makeServiceWithMocks(
   );
 
   return { service, database, magazordPrices, magazordProducts };
+}
+
+function candidateMappingInput() {
+  return {
+    confirmedParentProductCode: 'segundo-produto-came',
+    confirmedDerivativeProductCode: 'segundo-produto-came-04',
+    confirmCodes: true,
+    confirmedName: 'Segundo Produto CAME Teste',
+    confirmedBrandId: 154,
+    confirmedCategoryId: 18,
+    confirmedStoreId: 1,
+    confirmedType: 1,
+    confirmedOriginFiscal: 0,
+    confirmedSizeDerivationId: 2,
+    confirmedColorDerivationId: 1,
+    confirmedSizeDerivationItemId: 21,
+    confirmedColorDerivationItemId: 158,
+    confirmedSizeValue: '4',
+    confirmedColorValue: 'Cinza',
+    confirmedPriceTableId: 1,
+    confirmedPrice: 39.9,
+    confirmedStockDepositId: 251,
+    confirmedStockQuantity: 1,
+    confirmedStockType: 1,
+    confirmedStockOperationType: 1,
+    confirmedStockOriginMovement: 1,
+    confirmedImageTarget: 'DERIVATIVE' as const,
+  };
+}
+
+function candidateMappingMetadata() {
+  return {
+    parentProductCode: 'segundo-produto-came',
+    derivativeProductCode: 'segundo-produto-came-04',
+    name: 'Segundo Produto CAME Teste',
+    brandId: 154,
+    categoryId: 18,
+    storeId: 1,
+    type: 1,
+    originFiscal: 0,
+    sizeDerivationId: 2,
+    colorDerivationId: 1,
+    sizeDerivationItemId: 21,
+    colorDerivationItemId: 158,
+    sizeValue: '4',
+    colorValue: 'Cinza',
+    priceTableId: 1,
+    priceValue: 39.9,
+    stockDepositId: 251,
+    stockQuantity: 1,
+    stockType: 1,
+    stockOperationType: 1,
+    stockOriginMovement: 1,
+    imageTarget: 'DERIVATIVE',
+  };
 }
 
 function rawProduct(id: string) {

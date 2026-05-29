@@ -2237,3 +2237,102 @@ Interpretacao operacional:
 - `providerReadWarnings` indicam falha/transitoriedade em GET provider; o endpoint pode usar idempotencia `COMPLETED` e SyncLog `SUCCESS` como evidencia local.
 
 Esse dashboard e somente leitura. Ele nao substitui `readiness`/`preflight` antes de janelas reais futuras e nao autoriza repetir escrita para o mesmo produto. Para o piloto `vgatinho-fluflu-04`, a proxima acao recomendada e nao executar novamente e selecionar novo produto ou preparar generalizacao controlada.
+
+## Preparacao de segundo produto CAME
+
+Endpoint read-only para diagnosticar um novo candidato antes de qualquer escrita real:
+
+- `GET /admin/came-catalog/bling-products/:blingProductId/candidate-readiness`
+
+Use esse endpoint somente depois de escolher manualmente um novo `blingProductId` no Bling. Nao reutilize `16654503584` como segundo produto e nao reutilize as allowlists ou idempotencias do piloto concluido.
+
+O readiness de candidato:
+
+- le o produto no Bling pelo ID informado;
+- retorna nome, SKU/codigo, preco, estoque, variacoes, imagens e `rawKeys` sanitizadas;
+- monta um `camePlanPreview` preliminar com slug normalizado, codigo pai proposto e codigo derivacao proposto;
+- monta previews futuros para Produto Pai, Produto Derivacao, Preco, Estoque e Imagem;
+- retorna `writesPerformed=false` e `providerWritesPerformed=false`;
+- bloqueia qualquer execucao enquanto os mapeamentos nao forem confirmados.
+
+Blockers esperados enquanto a generalizacao nao estiver completa:
+
+- `CAME_CANDIDATE_MAPPING_NOT_GENERALIZED`
+- `CAME_CANDIDATE_PARENT_CODE_REQUIRES_OPERATOR_CONFIRMATION`
+- `CAME_CANDIDATE_DERIVATIVE_CODE_REQUIRES_OPERATOR_CONFIRMATION`
+- `CAME_CANDIDATE_CATEGORY_MAPPING_REQUIRES_OPERATOR_CONFIRMATION`
+- `CAME_CANDIDATE_BRAND_MAPPING_REQUIRES_OPERATOR_CONFIRMATION`
+- `CAME_CANDIDATE_STORE_REQUIRES_OPERATOR_CONFIRMATION`
+- `CAME_CANDIDATE_DERIVATION_IDS_REQUIRE_OPERATOR_CONFIRMATION`
+- `CAME_CANDIDATE_DERIVATION_ITEM_IDS_REQUIRE_OPERATOR_CONFIRMATION`
+- `CAME_CANDIDATE_PRICE_TABLE_REQUIRES_OPERATOR_CONFIRMATION`
+- `CAME_CANDIDATE_STOCK_DEPOSIT_AND_ORIGIN_REQUIRE_OPERATOR_CONFIRMATION`
+
+Campos que precisam de confirmacao antes de qualquer janela real:
+
+- codigo do Produto Pai e codigo da Produto Derivacao;
+- marca, categoria, loja;
+- derivacoes e itens de derivacao;
+- tabelaPreco e preco alvo;
+- deposito, quantidade, tipo, tipoOperacao e origemMovimento;
+- target de imagem e imagem principal;
+- allowlists especificas para o novo produto, sem wildcard.
+
+`GET /admin/came-catalog/bling-products/:blingProductId/lifecycle-status` tambem aceita IDs que ainda nao foram executados. Para produtos diferentes do piloto concluido, ele retorna um estado de candidato (`BLOCKED` ou `READY_FOR_NEXT_STEP`) baseado em `candidate-readiness`, sem tentar consultar os codigos Magazord do piloto.
+
+Esta etapa nao e sync em massa. Ela prepara um unico produto candidato por vez, com diagnostico e blockers claros. O proximo passo apos `candidate-readiness` e confirmar mapeamentos do novo produto e criar allowlists/idempotencias novas, em uma etapa separada.
+
+## Mapping local confirmado para segundo produto
+
+Antes de qualquer escrita real para um novo produto CAME, o operador deve confirmar localmente o mapping completo. Essa confirmacao nao cria Produto Pai, Derivacao, Preco, Estoque nem Imagem na Magazord; ela apenas salva uma trilha local auditavel para que os preflights usem dados especificos do novo `blingProductId`.
+
+Endpoints:
+
+- `POST /admin/came-catalog/bling-products/:blingProductId/candidate-mapping/validate`
+- `POST /admin/came-catalog/bling-products/:blingProductId/candidate-mapping/confirm-local`
+
+`validate` exige a frase:
+
+```json
+{
+  "confirmationPhrase": "I_UNDERSTAND_THIS_ONLY_VALIDATES_CAME_MAPPING"
+}
+```
+
+`confirm-local` revalida o mesmo body e exige:
+
+```json
+{
+  "confirmationPhrase": "I_UNDERSTAND_THIS_ONLY_SAVES_LOCAL_MAPPING_AND_DOES_NOT_CREATE_MAGAZORD_PRODUCTS"
+}
+```
+
+Campos obrigatorios do mapping:
+
+- `confirmedParentProductCode` e `confirmedDerivativeProductCode`, com `confirmCodes=true`;
+- `confirmedName`;
+- `confirmedBrandId`, `confirmedCategoryId`, `confirmedStoreId`, `confirmedType`, `confirmedOriginFiscal`;
+- `confirmedSizeDerivationId`, `confirmedColorDerivationId`, `confirmedSizeDerivationItemId`, `confirmedColorDerivationItemId`;
+- `confirmedSizeValue`, `confirmedColorValue`;
+- `confirmedPriceTableId`, `confirmedPrice`;
+- `confirmedStockDepositId`, `confirmedStockQuantity`, `confirmedStockType`, `confirmedStockOperationType`, `confirmedStockOriginMovement`;
+- `confirmedImageTarget` como `PARENT`, `DERIVATIVE` ou `NONE`.
+
+Regras de seguranca:
+
+- codigos pai e derivacao nao podem ser iguais;
+- um produto diferente do piloto nao pode reutilizar `vgatinho-fluflu` ou `vgatinho-fluflu-04`;
+- allowlists com `*` bloqueiam a validacao;
+- mapping existente nao e sobrescrito sem `allowReplaceExistingMapping=true`;
+- `confirm-local` retorna `writesPerformed=true` apenas para escrita local, com `providerWritesPerformed=false`.
+
+Armazenamento local:
+
+- escopo: `CAME_CANDIDATE_MAPPING`;
+- banco: `IdempotencyKey`;
+- status de banco: `COMPLETED`, porque a confirmacao local foi concluida;
+- status operacional em metadata/resposta: `CONFIRMED_LOCAL`.
+
+Quando existe mapping `CONFIRMED_LOCAL`, `candidate-readiness` remove `CAME_CANDIDATE_MAPPING_NOT_GENERALIZED`, retorna `mappingStatus=CONFIRMED_LOCAL`, monta previews completos para Produto Pai, Derivacao, Preco, Estoque e Imagem, e conserva todas as escritas bloqueadas por flags reais false. O `lifecycle-status` de um candidato com mapping local deve retornar `READY_FOR_NEXT_STEP`/`MAPPING_CONFIRMED_READY_FOR_PREFLIGHT`, nunca `COMPLETED`.
+
+Proximo passo depois do mapping confirmado: rodar preflights especificos do novo produto, revisar allowlists especificas e abrir janelas reais unitarias somente quando o operador aprovar cada etapa. Isso ainda nao e sync em massa.

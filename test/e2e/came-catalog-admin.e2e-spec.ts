@@ -652,6 +652,73 @@ describe('CAME catalog admin e2e', () => {
       writesPerformed: false,
       providerWritesPerformed: false,
     }),
+    getCameCandidateReadiness: jest.fn().mockResolvedValue({
+      readinessType: 'CAME_CANDIDATE_READINESS',
+      blingProductId: '999999999',
+      sourceBlingAccountId: 'dd9ae29d-c7f2-46c0-b62f-15a98d9bbc66',
+      candidateStatus: 'BLOCKED_BY_MAPPING',
+      blingProduct: {
+        id: '999999999',
+        nome: 'Segundo Produto CAME Teste',
+        sku: 'segundo-produto-came-04',
+        price: 39.9,
+        stock: 2,
+        images: { rawCount: 0, candidates: [] },
+      },
+      camePlanPreview: {
+        sourceSku: 'segundo-produto-came-04',
+        normalizedSlug: 'segundo-produto-came-04',
+        proposedParentProductCode: 'segundo-produto-came',
+        proposedDerivativeProductCode: 'segundo-produto-came-04',
+        brandId: null,
+        categoryId: null,
+        derivationIds: [],
+        derivationItemIds: [],
+        missingRequiredFields: ['CAME_CANDIDATE_CATEGORY_MAPPING_REQUIRES_OPERATOR_CONFIRMATION'],
+      },
+      steps: {
+        parentProduct: {
+          executionBlocked: true,
+          writesPerformed: false,
+          providerWritesPerformed: false,
+        },
+      },
+      blockers: ['CAME_CANDIDATE_MAPPING_NOT_GENERALIZED'],
+      warnings: ['CAME_CANDIDATE_READINESS_READ_ONLY'],
+      writesPerformed: false,
+      providerWritesPerformed: false,
+    }),
+    validateCameCandidateMapping: jest.fn().mockResolvedValue({
+      validationType: 'CAME_CANDIDATE_MAPPING_VALIDATE',
+      blingProductId: '999999999',
+      sourceBlingAccountId: 'dd9ae29d-c7f2-46c0-b62f-15a98d9bbc66',
+      camePlanPreview: {
+        mappingStatus: 'VALIDATED_LOCAL',
+        proposedParentProductCode: 'segundo-produto-came',
+        proposedDerivativeProductCode: 'segundo-produto-came-04',
+      },
+      idempotencyPreview: {
+        parentProduct:
+          'CAME_PARENT_PRODUCT_CREATE:dd9ae29d-c7f2-46c0-b62f-15a98d9bbc66:999999999:segundo-produto-came:154:18:1',
+        productDerivative:
+          'CAME_PRODUCT_DERIVATIVE_CREATE:dd9ae29d-c7f2-46c0-b62f-15a98d9bbc66:999999999:segundo-produto-came:segundo-produto-came-04:1',
+        reusesPilotKeys: false,
+      },
+      blockers: [],
+      warnings: ['CAME_CANDIDATE_MAPPING_LOCAL_ONLY_NO_PROVIDER_WRITE'],
+      writesPerformed: false,
+      providerWritesPerformed: false,
+    }),
+    confirmCameCandidateMappingLocal: jest.fn().mockResolvedValue({
+      confirmationType: 'CAME_CANDIDATE_MAPPING_CONFIRM_LOCAL',
+      blingProductId: '999999999',
+      mappingId: 'mapping-local-1',
+      mappingStatus: 'CONFIRMED_LOCAL',
+      blockers: [],
+      warnings: ['CAME_CANDIDATE_MAPPING_LOCAL_ONLY_NO_PROVIDER_WRITE'],
+      writesPerformed: true,
+      providerWritesPerformed: false,
+    }),
     getCameImageReadiness: jest.fn().mockResolvedValue({
       readinessType: 'CAME_IMAGE_READINESS',
       blingProductId: '16654503584',
@@ -1846,6 +1913,118 @@ describe('CAME catalog admin e2e', () => {
       'CAME_STOCK_PREVIOUS_UNCERTAIN_ATTEMPT_RESOLVED_AS_LEGACY_CODE',
     );
     expect(cameCatalog.getCameLifecycleStatus).toHaveBeenCalledWith('16654503584');
+  });
+
+  it('returns CAME candidate readiness for a non-pilot product without provider writes', async () => {
+    const response = await request(app.getHttpServer())
+      .get('/admin/came-catalog/bling-products/999999999/candidate-readiness')
+      .expect(200);
+
+    expect(response.body.data).toMatchObject({
+      readinessType: 'CAME_CANDIDATE_READINESS',
+      blingProductId: '999999999',
+      candidateStatus: 'BLOCKED_BY_MAPPING',
+      camePlanPreview: {
+        proposedDerivativeProductCode: 'segundo-produto-came-04',
+      },
+      blockers: ['CAME_CANDIDATE_MAPPING_NOT_GENERALIZED'],
+      writesPerformed: false,
+      providerWritesPerformed: false,
+    });
+    expect(cameCatalog.getCameCandidateReadiness).toHaveBeenCalledWith('999999999');
+    expect(cameCatalog.getCameCandidateReadiness).not.toHaveBeenCalledWith('16654503584');
+  });
+
+  it('validates a local CAME candidate mapping without provider writes', async () => {
+    const body = {
+      confirmedParentProductCode: 'segundo-produto-came',
+      confirmedDerivativeProductCode: 'segundo-produto-came-04',
+      confirmCodes: true,
+      confirmedName: 'Segundo Produto CAME Teste',
+      confirmedBrandId: 154,
+      confirmedCategoryId: 18,
+      confirmedStoreId: 1,
+      confirmedType: 1,
+      confirmedOriginFiscal: 0,
+      confirmedSizeDerivationId: 2,
+      confirmedColorDerivationId: 1,
+      confirmedSizeDerivationItemId: 21,
+      confirmedColorDerivationItemId: 158,
+      confirmedSizeValue: '4',
+      confirmedColorValue: 'Cinza',
+      confirmedPriceTableId: 1,
+      confirmedPrice: 39.9,
+      confirmedStockDepositId: 251,
+      confirmedStockQuantity: 1,
+      confirmedStockType: 1,
+      confirmedStockOperationType: 1,
+      confirmedStockOriginMovement: 1,
+      confirmedImageTarget: 'DERIVATIVE',
+      confirmationPhrase: 'I_UNDERSTAND_THIS_ONLY_VALIDATES_CAME_MAPPING',
+    };
+
+    const response = await request(app.getHttpServer())
+      .post('/admin/came-catalog/bling-products/999999999/candidate-mapping/validate')
+      .send(body)
+      .expect(201);
+
+    expect(response.body.data).toMatchObject({
+      validationType: 'CAME_CANDIDATE_MAPPING_VALIDATE',
+      blingProductId: '999999999',
+      camePlanPreview: {
+        mappingStatus: 'VALIDATED_LOCAL',
+        proposedDerivativeProductCode: 'segundo-produto-came-04',
+      },
+      blockers: [],
+      writesPerformed: false,
+      providerWritesPerformed: false,
+    });
+    expect(response.body.data.idempotencyPreview.reusesPilotKeys).toBe(false);
+    expect(cameCatalog.validateCameCandidateMapping).toHaveBeenCalledWith('999999999', body);
+  });
+
+  it('confirms a local CAME candidate mapping with local write only', async () => {
+    const body = {
+      confirmedParentProductCode: 'segundo-produto-came',
+      confirmedDerivativeProductCode: 'segundo-produto-came-04',
+      confirmCodes: true,
+      confirmedName: 'Segundo Produto CAME Teste',
+      confirmedBrandId: 154,
+      confirmedCategoryId: 18,
+      confirmedStoreId: 1,
+      confirmedType: 1,
+      confirmedOriginFiscal: 0,
+      confirmedSizeDerivationId: 2,
+      confirmedColorDerivationId: 1,
+      confirmedSizeDerivationItemId: 21,
+      confirmedColorDerivationItemId: 158,
+      confirmedSizeValue: '4',
+      confirmedColorValue: 'Cinza',
+      confirmedPriceTableId: 1,
+      confirmedPrice: 39.9,
+      confirmedStockDepositId: 251,
+      confirmedStockQuantity: 1,
+      confirmedStockType: 1,
+      confirmedStockOperationType: 1,
+      confirmedStockOriginMovement: 1,
+      confirmedImageTarget: 'DERIVATIVE',
+      confirmationPhrase:
+        'I_UNDERSTAND_THIS_ONLY_SAVES_LOCAL_MAPPING_AND_DOES_NOT_CREATE_MAGAZORD_PRODUCTS',
+    };
+
+    const response = await request(app.getHttpServer())
+      .post('/admin/came-catalog/bling-products/999999999/candidate-mapping/confirm-local')
+      .send(body)
+      .expect(201);
+
+    expect(response.body.data).toMatchObject({
+      confirmationType: 'CAME_CANDIDATE_MAPPING_CONFIRM_LOCAL',
+      blingProductId: '999999999',
+      mappingStatus: 'CONFIRMED_LOCAL',
+      writesPerformed: true,
+      providerWritesPerformed: false,
+    });
+    expect(cameCatalog.confirmCameCandidateMappingLocal).toHaveBeenCalledWith('999999999', body);
   });
 
   it('returns CAME image readiness without provider writes', async () => {

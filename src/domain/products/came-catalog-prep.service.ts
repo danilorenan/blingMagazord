@@ -54,6 +54,7 @@ const CAME_PRODUCT_CREATE_SCOPE = 'CAME_PRODUCT_CREATE';
 const CAME_PARENT_PRODUCT_CREATE_SCOPE = 'CAME_PARENT_PRODUCT_CREATE';
 const CAME_PRODUCT_DERIVATIVE_CREATE_SCOPE = 'CAME_PRODUCT_DERIVATIVE_CREATE';
 const CAME_PRICE_UPDATE_SCOPE = 'CAME_PRICE_UPDATE';
+const CAME_CANDIDATE_MAPPING_SCOPE = 'CAME_CANDIDATE_MAPPING';
 const CAME_PARENT_PRODUCT_CREATE_PROVIDER_PATH = '/api/v2/site/produto';
 const CAME_PARENT_PRODUCT_READ_PROVIDER_PATH = '/api/v2/site/produto/{codigoProduto}';
 const CAME_PARENT_PRODUCT_CONFIRMATION_PHRASE =
@@ -76,6 +77,10 @@ const CAME_IMAGE_PARENT_MEDIA_PROVIDER_PATH = '/api/v2/site/produto/{codigoProdu
 const CAME_IMAGE_UPLOAD_SCOPE = 'CAME_IMAGE_UPLOAD_DERIVATIVE';
 const CAME_IMAGE_CONFIRMATION_PHRASE = 'I_UNDERSTAND_THIS_UPLOADS_AND_LINKS_REAL_CAME_IMAGE';
 const CAME_IMAGE_MAX_DOWNLOAD_BYTES = 5 * 1024 * 1024;
+const CAME_CANDIDATE_MAPPING_VALIDATE_CONFIRMATION =
+  'I_UNDERSTAND_THIS_ONLY_VALIDATES_CAME_MAPPING';
+const CAME_CANDIDATE_MAPPING_CONFIRM_LOCAL_PHRASE =
+  'I_UNDERSTAND_THIS_ONLY_SAVES_LOCAL_MAPPING_AND_DOES_NOT_CREATE_MAGAZORD_PRODUCTS';
 
 export interface CameFullPilotPackageInput {
   targetDepositId?: number;
@@ -149,6 +154,44 @@ export interface CameImagePreflightInput {
   confirmTargetScope?: boolean;
   maxImages?: number;
   confirmationPhrase?: string;
+}
+
+export interface CameCandidateMappingInput {
+  confirmedParentProductCode?: string;
+  confirmedDerivativeProductCode?: string;
+  confirmCodes?: boolean;
+  confirmedName?: string;
+  confirmedBrandId?: number;
+  confirmedCategoryId?: number;
+  confirmedStoreId?: number;
+  confirmedType?: number;
+  confirmedOriginFiscal?: number;
+  confirmedSizeDerivationId?: number;
+  confirmedColorDerivationId?: number;
+  confirmedSizeDerivationItemId?: number;
+  confirmedColorDerivationItemId?: number;
+  confirmedSizeValue?: string;
+  confirmedColorValue?: string;
+  confirmedPriceTableId?: number;
+  confirmedPrice?: number;
+  confirmedStockDepositId?: number;
+  confirmedStockQuantity?: number;
+  confirmedStockType?: number;
+  confirmedStockOperationType?: number;
+  confirmedStockOriginMovement?: number;
+  confirmedImageTarget?: 'PARENT' | 'DERIVATIVE' | 'NONE';
+  allowReplaceExistingMapping?: boolean;
+  confirmationPhrase?: string;
+}
+
+interface CameCandidateMappingRecord {
+  id: string;
+  key: string;
+  status: string;
+  metadata: unknown;
+  createdAt: Date;
+  updatedAt: Date;
+  completedAt: Date | null;
 }
 
 export interface CameProductRealControlledInput {
@@ -664,6 +707,355 @@ export class CameCatalogPrepService {
       blockers: Array.from(new Set(blockers)),
       warnings,
       writesPerformed: false,
+    };
+  }
+
+  async getCameCandidateReadiness(blingProductId: string) {
+    const account = await this.requireCameAccount();
+    const rawProduct = await this.blingProducts.getProductById(account.id, blingProductId);
+    const candidate = this.toCandidate(rawProduct);
+    const sourceSku = nonEmpty(candidate.sku) ?? '';
+    const normalizedSlug = normalizeMagazordCode(sourceSku || (candidate.nome ?? ''));
+    const codePlan = buildCameCatalogCodePlan({ originalSku: sourceSku || normalizedSlug });
+    const rawImages = extractRawImages(rawProduct);
+    const imagePlan = this.buildCameImagePlan(
+      rawProduct,
+      rawImages,
+      this.config.cameImageMaxImages,
+    );
+    const confirmedLocalMapping = await this.findConfirmedCameCandidateMapping(
+      account.id,
+      blingProductId,
+    );
+    if (confirmedLocalMapping) {
+      return this.buildCameCandidateReadinessFromConfirmedMapping({
+        account,
+        blingProductId,
+        rawProduct,
+        candidate,
+        rawImages,
+        imagePlan,
+        mappingRecord: confirmedLocalMapping,
+      });
+    }
+    const rawCategory = readUnknownField(rawProduct, 'categoria');
+    const rawBrand = readUnknownField(rawProduct, 'marca');
+    const categoryId = readNumberField(rawCategory, 'id') ?? readStringField(rawCategory, 'id');
+    const categoryName =
+      readStringField(rawCategory, 'descricao') ?? readStringField(rawCategory, 'nome');
+    const brandId = readNumberField(rawBrand, 'id') ?? readStringField(rawBrand, 'id');
+    const brandName = readStringField(rawBrand, 'nome') ?? readStringField(rawBrand, 'descricao');
+    const variationCount = countArrayLike(readUnknownField(rawProduct, 'variacoes'));
+    const missingRequiredFields = Array.from(
+      new Set([
+        ...(!sourceSku ? ['CAME_CANDIDATE_SKU_MISSING'] : []),
+        ...(!candidate.nome ? ['CAME_CANDIDATE_NAME_MISSING'] : []),
+        'CAME_CANDIDATE_PARENT_CODE_REQUIRES_OPERATOR_CONFIRMATION',
+        'CAME_CANDIDATE_DERIVATIVE_CODE_REQUIRES_OPERATOR_CONFIRMATION',
+        'CAME_CANDIDATE_CATEGORY_MAPPING_REQUIRES_OPERATOR_CONFIRMATION',
+        'CAME_CANDIDATE_BRAND_MAPPING_REQUIRES_OPERATOR_CONFIRMATION',
+        'CAME_CANDIDATE_STORE_REQUIRES_OPERATOR_CONFIRMATION',
+        'CAME_CANDIDATE_DERIVATION_IDS_REQUIRE_OPERATOR_CONFIRMATION',
+        'CAME_CANDIDATE_DERIVATION_ITEM_IDS_REQUIRE_OPERATOR_CONFIRMATION',
+        'CAME_CANDIDATE_PRICE_TABLE_REQUIRES_OPERATOR_CONFIRMATION',
+        'CAME_CANDIDATE_STOCK_DEPOSIT_AND_ORIGIN_REQUIRE_OPERATOR_CONFIRMATION',
+        ...(rawImages.length === 0 ? ['CAME_CANDIDATE_IMAGE_SOURCE_NOT_FOUND'] : []),
+      ]),
+    );
+    const hardcodedPilotFields = buildCamePilotHardcodedFieldReport();
+    const blockers = Array.from(
+      new Set(['CAME_CANDIDATE_MAPPING_NOT_GENERALIZED', ...missingRequiredFields]),
+    );
+    const warnings = Array.from(
+      new Set([
+        'CAME_CANDIDATE_READINESS_READ_ONLY',
+        ...(blingProductId === CAME_PILOT_BLING_PRODUCT_ID
+          ? ['CAME_CANDIDATE_ID_MATCHES_COMPLETED_PILOT_PRODUCT']
+          : []),
+        ...codePlan.warnings,
+        ...(variationCount > 0 ? ['CAME_CANDIDATE_HAS_VARIATIONS_REQUIRES_MAPPING_REVIEW'] : []),
+        ...imagePlan.warnings,
+      ]),
+    );
+
+    return {
+      readinessType: 'CAME_CANDIDATE_READINESS',
+      blingProductId,
+      sourceBlingAccountId: account.id,
+      sourceBlingAccountSlug: account.slug,
+      candidateStatus: blockers.length === 0 ? 'READY_FOR_PARENT_PREFLIGHT' : 'BLOCKED_BY_MAPPING',
+      blingProduct: {
+        id: rawProduct.id,
+        nome: candidate.nome,
+        sku: candidate.sku,
+        price: candidate.price,
+        stock: candidate.stock,
+        situation: candidate.situation,
+        active: candidate.active,
+        variationCount,
+        rawKeys: rawKeys(rawProduct),
+        category: {
+          id: categoryId ?? null,
+          name: categoryName ?? null,
+          rawKeys: rawKeys(rawCategory),
+        },
+        brand: {
+          id: brandId ?? null,
+          name: brandName ?? null,
+          rawKeys: rawKeys(rawBrand),
+        },
+        images: {
+          rawCount: rawImages.length,
+          candidates: rawImages.map((rawImage, index) =>
+            summarizeRawBlingImageCandidate(rawImage, index),
+          ),
+          selectedCount: imagePlan.selectedImages.length,
+          ignoredCount: imagePlan.ignoredImages.length,
+        },
+      },
+      camePlanPreview: {
+        sourceSku,
+        normalizedSlug,
+        proposedParentProductCode: codePlan.parentProductCodeCandidate,
+        proposedDerivativeProductCode: codePlan.derivativeProductCodeCandidate,
+        proposedName: candidate.nome ?? null,
+        brandId: null,
+        categoryId: null,
+        storeId: null,
+        derivationIds: [],
+        derivationItemIds: [],
+        sizeValue: null,
+        colorValue: null,
+        priceCandidate: candidate.price ?? null,
+        stockCandidate: candidate.stock ?? null,
+        imageCandidates: {
+          rawCount: rawImages.length,
+          selectedPreview: imagePlan.selectedImages,
+          ignoredPreview: imagePlan.ignoredImages,
+        },
+        codeDiagnostics: codePlan,
+        missingRequiredFields,
+        confidence: 'LOW_REQUIRES_OPERATOR_MAPPING',
+        warnings,
+      },
+      steps: {
+        parentProduct: {
+          status: 'BLOCKED_BY_MAPPING',
+          requestPreview: {
+            method: 'POST',
+            providerPath: CAME_PARENT_PRODUCT_CREATE_PROVIDER_PATH,
+            retryEnabled: false,
+          },
+          payloadPreview: null,
+          executionBlocked: true,
+          blockers: [
+            'CAME_PARENT_PRODUCT_REAL_DISABLED',
+            'CAME_CANDIDATE_PARENT_MAPPING_NOT_CONFIRMED',
+          ],
+          writesPerformed: false,
+          providerWritesPerformed: false,
+        },
+        productDerivative: {
+          status: 'BLOCKED_BY_MAPPING',
+          requestPreview: {
+            method: 'POST',
+            providerPath: `/api/v2/site/produto/${codePlan.parentProductCodeCandidate}/derivacao`,
+            retryEnabled: false,
+          },
+          payloadPreview: null,
+          executionBlocked: true,
+          blockers: [
+            'CAME_PRODUCT_DERIVATIVE_REAL_DISABLED',
+            'CAME_CANDIDATE_DERIVATIVE_MAPPING_NOT_CONFIRMED',
+          ],
+          writesPerformed: false,
+          providerWritesPerformed: false,
+        },
+        price: {
+          status: 'BLOCKED_BY_MAPPING',
+          requestPreview: {
+            method: 'POST',
+            providerPath: CAME_PRICE_CREATE_PROVIDER_PATH,
+            retryEnabled: false,
+          },
+          payloadPreview: candidate.price
+            ? [
+                {
+                  produto: codePlan.derivativeProductCodeCandidate,
+                  tabelaPreco: null,
+                  precoVenda: candidate.price,
+                },
+              ]
+            : null,
+          executionBlocked: true,
+          blockers: ['CAME_PRICE_REAL_DISABLED', 'CAME_PRICE_TABLE_NOT_CONFIRMED'],
+          writesPerformed: false,
+          providerWritesPerformed: false,
+        },
+        stock: {
+          status: 'BLOCKED_BY_MAPPING',
+          requestPreview: {
+            method: 'POST',
+            providerPath: CAME_STOCK_MOVEMENT_CREATE_PROVIDER_PATH,
+            retryEnabled: false,
+          },
+          payloadPreview: {
+            produto: codePlan.derivativeProductCodeCandidate,
+            deposito: Number(CAME_TARGET_DEPOSIT_ID),
+            quantidade: candidate.stock && candidate.stock > 0 ? 1 : null,
+            tipo: 1,
+            tipoOperacao: 1,
+            origemMovimento: null,
+          },
+          executionBlocked: true,
+          blockers: [
+            'CAME_STOCK_MOVEMENT_REAL_DISABLED',
+            'CAME_STOCK_MOVEMENT_ORIGIN_NOT_CONFIRMED',
+          ],
+          writesPerformed: false,
+          providerWritesPerformed: false,
+        },
+        image: {
+          status: imagePlan.selectedImages.length > 0 ? 'BLOCKED_BY_MAPPING' : 'BLOCKED_NO_IMAGE',
+          requestPreview: {
+            upload: {
+              method: 'POST',
+              providerPath: CAME_IMAGE_MEDIA_UPLOAD_PROVIDER_PATH,
+              retryEnabled: false,
+            },
+            relation: {
+              method: 'POST',
+              providerPath: CAME_IMAGE_DERIVATIVE_MEDIA_PROVIDER_PATH.replace(
+                '{codigoProduto}',
+                codePlan.parentProductCodeCandidate,
+              ).replace('{codigo}', codePlan.derivativeProductCodeCandidate),
+              retryEnabled: false,
+            },
+          },
+          payloadPreview: null,
+          executionBlocked: true,
+          blockers: [
+            'CAME_IMAGE_REAL_DISABLED',
+            ...(imagePlan.selectedImages.length > 0 ? [] : ['CAME_IMAGE_NO_SOURCE_IMAGES_FOUND']),
+            'CAME_IMAGE_TARGET_SCOPE_CONFIRMATION_REQUIRED',
+          ],
+          writesPerformed: false,
+          providerWritesPerformed: false,
+        },
+      },
+      idempotencyPreview: {
+        parentProduct: `CAME_PARENT_PRODUCT_CREATE:${account.id}:${blingProductId}:${codePlan.parentProductCodeCandidate}:<brandId>:<categoryId>:<storeId>`,
+        productDerivative: `CAME_PRODUCT_DERIVATIVE_CREATE:${account.id}:${blingProductId}:${codePlan.parentProductCodeCandidate}:${codePlan.derivativeProductCodeCandidate}:<storeId>`,
+        price: `CAME_PRICE_UPDATE:${account.id}:${blingProductId}:${codePlan.derivativeProductCodeCandidate}:<tabelaPreco>:<precoVenda>`,
+        stock: `CAME_STOCK_MOVEMENT:${account.id}:${blingProductId}:${codePlan.derivativeProductCodeCandidate}:<deposito>:<quantidade>:<tipoOperacao>:<origemMovimento>`,
+        image: `CAME_IMAGE_UPLOAD_DERIVATIVE:${account.id}:${blingProductId}:${codePlan.parentProductCodeCandidate}:${codePlan.derivativeProductCodeCandidate}:<imageHashOrCanonicalKey>`,
+        reusesPilotKeys: false,
+      },
+      generalizationAudit: hardcodedPilotFields,
+      flags: this.getCameCatalogRealFlagsSnapshot(),
+      blockers,
+      warnings,
+      nextRecommendedAction:
+        'Confirmar mapeamentos do novo produto antes de qualquer janela real: codigos, marca, categoria, loja, derivacoes, tabela de preco, deposito/origem e imagem.',
+      writesPerformed: false,
+      providerWritesPerformed: false,
+    };
+  }
+
+  async validateCameCandidateMapping(blingProductId: string, input: CameCandidateMappingInput) {
+    return this.buildCameCandidateMappingValidation(
+      blingProductId,
+      input,
+      CAME_CANDIDATE_MAPPING_VALIDATE_CONFIRMATION,
+      false,
+    );
+  }
+
+  async confirmCameCandidateMappingLocal(blingProductId: string, input: CameCandidateMappingInput) {
+    const validation = await this.buildCameCandidateMappingValidation(
+      blingProductId,
+      input,
+      CAME_CANDIDATE_MAPPING_CONFIRM_LOCAL_PHRASE,
+      true,
+    );
+    if (validation.blockers.length > 0 || !validation.mappingKey) {
+      return {
+        ...validation,
+        confirmationType: 'CAME_CANDIDATE_MAPPING_CONFIRM_LOCAL',
+        localWriteAttempted: false,
+        writesPerformed: false,
+        providerWritesPerformed: false,
+      };
+    }
+
+    const existing = await this.findConfirmedCameCandidateMapping(
+      validation.sourceBlingAccountId,
+      blingProductId,
+    );
+    if (existing && input.allowReplaceExistingMapping !== true) {
+      return {
+        ...validation,
+        confirmationType: 'CAME_CANDIDATE_MAPPING_CONFIRM_LOCAL',
+        mappingStatus: 'CONFIRMED_LOCAL',
+        mappingId: existing.id,
+        localWriteAttempted: false,
+        blockers: ['CAME_CANDIDATE_MAPPING_ALREADY_CONFIRMED_LOCAL'],
+        warnings: Array.from(new Set([...validation.warnings, 'CAME_CANDIDATE_MAPPING_REUSED'])),
+        writesPerformed: false,
+        providerWritesPerformed: false,
+      };
+    }
+
+    const now = new Date();
+    const saved = await this.database.idempotencyKey.upsert({
+      where: {
+        accountId_scope_key: {
+          accountId: validation.sourceBlingAccountId,
+          scope: CAME_CANDIDATE_MAPPING_SCOPE,
+          key: validation.mappingKey,
+        },
+      },
+      update: {
+        status: 'COMPLETED',
+        completedAt: now,
+        metadata: toOptionalPrismaJson({
+          mappingStatus: 'CONFIRMED_LOCAL',
+          confirmedAt: now.toISOString(),
+          confirmedBy: 'OPERATOR_CONFIRMED_ADMIN_ENDPOINT',
+          blingProductId,
+          mapping: validation.confirmedMapping,
+          camePlanPreview: validation.camePlanPreview,
+          idempotencyPreview: validation.idempotencyPreview,
+        }),
+      },
+      create: {
+        accountId: validation.sourceBlingAccountId,
+        scope: CAME_CANDIDATE_MAPPING_SCOPE,
+        key: validation.mappingKey,
+        entity: CAME_CANDIDATE_MAPPING_SCOPE,
+        entityId: blingProductId,
+        status: 'COMPLETED',
+        completedAt: now,
+        metadata: toOptionalPrismaJson({
+          mappingStatus: 'CONFIRMED_LOCAL',
+          confirmedAt: now.toISOString(),
+          confirmedBy: 'OPERATOR_CONFIRMED_ADMIN_ENDPOINT',
+          blingProductId,
+          mapping: validation.confirmedMapping,
+          camePlanPreview: validation.camePlanPreview,
+          idempotencyPreview: validation.idempotencyPreview,
+        }),
+      },
+    });
+
+    return {
+      ...validation,
+      confirmationType: 'CAME_CANDIDATE_MAPPING_CONFIRM_LOCAL',
+      mappingId: saved.id,
+      mappingStatus: 'CONFIRMED_LOCAL',
+      localWriteAttempted: true,
+      writesPerformed: true,
+      providerWritesPerformed: false,
     };
   }
 
@@ -2882,6 +3274,49 @@ export class CameCatalogPrepService {
   }
 
   async getCameLifecycleStatus(blingProductId: string) {
+    if (blingProductId !== CAME_PILOT_BLING_PRODUCT_ID) {
+      const candidateReadiness = await this.getCameCandidateReadiness(blingProductId);
+      return {
+        statusType: 'CAME_LIFECYCLE_STATUS',
+        generatedAt: new Date().toISOString(),
+        source: 'CANDIDATE_READINESS_READ_ONLY_BLING_GET_AND_LOCAL_DIAGNOSTIC',
+        blingProductId,
+        sourceBlingAccountId: CAME_ACCOUNT_ID,
+        candidateStatus: candidateReadiness.candidateStatus,
+        parentProduct: { status: 'NOT_STARTED', found: false, blockers: [] },
+        productDerivative: { status: 'NOT_STARTED', found: false, blockers: [] },
+        price: { status: 'NOT_STARTED', found: false, blockers: [] },
+        stock: { status: 'NOT_STARTED', found: false, blockers: [] },
+        image: { status: 'NOT_STARTED', found: false, blockers: [] },
+        flags: this.getCameCatalogRealFlagsSnapshot(),
+        allowlists: {
+          cameParentProductAllowedCodes: this.config.cameParentProductAllowedCodes,
+          cameProductDerivativeAllowedCodes: this.config.cameProductDerivativeAllowedCodes,
+          camePriceAllowedDerivativeCodes: this.config.camePriceAllowedDerivativeCodes,
+          cameStockMovementAllowedDerivativeCodes:
+            this.config.cameStockMovementAllowedDerivativeCodes,
+          cameStockMovementAllowedDepositIds: this.config.cameStockMovementAllowedDepositIds,
+          cameStockMovementAllowedOriginMovements:
+            this.config.cameStockMovementAllowedOriginMovements,
+          cameImageAllowedDerivativeCodes: this.config.cameImageAllowedDerivativeCodes,
+          cameImageAllowedParentCodes: this.config.cameImageAllowedParentCodes,
+        },
+        candidateReadiness,
+        blockers: candidateReadiness.blockers,
+        warnings: candidateReadiness.warnings,
+        providerReadWarnings: [],
+        overallStatus: [
+          'READY_FOR_PARENT_PREFLIGHT',
+          'MAPPING_CONFIRMED_READY_FOR_PREFLIGHT',
+        ].includes(candidateReadiness.candidateStatus)
+          ? 'READY_FOR_NEXT_STEP'
+          : 'BLOCKED',
+        nextRecommendedAction: candidateReadiness.nextRecommendedAction,
+        writesPerformed: false,
+        providerWritesPerformed: false,
+      };
+    }
+
     const report = await this.getFinalPilotReport(blingProductId);
     const priceItem = readFirstProviderDataItem(report.price.readResponse);
     const stockItem = readFirstProviderDataItem(report.stock.stockRead.response);
@@ -5262,6 +5697,503 @@ export class CameCatalogPrepService {
       cameProductRealEnabled: this.config.cameProductRealEnabled,
       cameImageRealEnabled: this.config.cameImageRealEnabled,
     };
+  }
+
+  private async buildCameCandidateMappingValidation(
+    blingProductId: string,
+    input: CameCandidateMappingInput,
+    expectedConfirmationPhrase: string,
+    forLocalSave: boolean,
+  ) {
+    const account = await this.requireCameAccount();
+    const rawProduct = await this.blingProducts.getProductById(account.id, blingProductId);
+    const candidate = this.toCandidate(rawProduct);
+    const parentCode = input.confirmedParentProductCode ?? '';
+    const derivativeCode = input.confirmedDerivativeProductCode ?? '';
+    const parentValidation = validateMagazordCode(parentCode);
+    const derivativeValidation = validateMagazordCode(derivativeCode);
+    const confirmedMapping = {
+      sourceSku: candidate.sku,
+      parentProductCode: parentCode,
+      derivativeProductCode: derivativeCode,
+      name: input.confirmedName ?? candidate.nome ?? null,
+      brandId: input.confirmedBrandId ?? null,
+      categoryId: input.confirmedCategoryId ?? null,
+      storeId: input.confirmedStoreId ?? null,
+      type: input.confirmedType ?? null,
+      originFiscal: input.confirmedOriginFiscal ?? null,
+      sizeDerivationId: input.confirmedSizeDerivationId ?? null,
+      colorDerivationId: input.confirmedColorDerivationId ?? null,
+      sizeDerivationItemId: input.confirmedSizeDerivationItemId ?? null,
+      colorDerivationItemId: input.confirmedColorDerivationItemId ?? null,
+      sizeValue: input.confirmedSizeValue ?? null,
+      colorValue: input.confirmedColorValue ?? null,
+      priceTableId: input.confirmedPriceTableId ?? null,
+      priceValue: input.confirmedPrice ?? null,
+      stockDepositId: input.confirmedStockDepositId ?? null,
+      stockQuantity: input.confirmedStockQuantity ?? null,
+      stockType: input.confirmedStockType ?? null,
+      stockOperationType: input.confirmedStockOperationType ?? null,
+      stockOriginMovement: input.confirmedStockOriginMovement ?? null,
+      imageTarget: input.confirmedImageTarget ?? null,
+    };
+    const mappingKey =
+      parentCode && derivativeCode
+        ? this.buildCameCandidateMappingKey(account.id, blingProductId, parentCode, derivativeCode)
+        : null;
+    const idempotencyPreview = {
+      parentProduct:
+        parentCode && input.confirmedBrandId && input.confirmedCategoryId && input.confirmedStoreId
+          ? buildCameParentProductCreateIdempotencyKey({
+              accountId: account.id,
+              blingProductId,
+              parentProductCode: parentCode,
+              brandId: String(input.confirmedBrandId),
+              categoryId: String(input.confirmedCategoryId),
+              storeId: String(input.confirmedStoreId),
+            })
+          : null,
+      productDerivative:
+        parentCode && derivativeCode && input.confirmedStoreId
+          ? buildCameProductDerivativeCreateIdempotencyKey({
+              accountId: account.id,
+              blingProductId,
+              parentProductCode: parentCode,
+              derivativeProductCode: derivativeCode,
+              storeId: String(input.confirmedStoreId),
+            })
+          : null,
+      price:
+        derivativeCode && input.confirmedPriceTableId && input.confirmedPrice
+          ? `${CAME_PRICE_UPDATE_SCOPE}:${account.id}:${blingProductId}:${derivativeCode}:${String(input.confirmedPriceTableId)}:${String(input.confirmedPrice)}`
+          : null,
+      stock:
+        derivativeCode &&
+        input.confirmedStockDepositId &&
+        input.confirmedStockQuantity &&
+        input.confirmedStockOperationType !== undefined &&
+        input.confirmedStockOriginMovement !== undefined
+          ? buildCameStockMovementIdempotencyKey({
+              accountId: account.id,
+              blingProductId,
+              derivativeCode,
+              depositId: input.confirmedStockDepositId,
+              quantity: input.confirmedStockQuantity,
+              tipoOperacao: input.confirmedStockOperationType,
+              origemMovimento: input.confirmedStockOriginMovement,
+            })
+          : null,
+      image:
+        parentCode && derivativeCode
+          ? `${CAME_IMAGE_UPLOAD_SCOPE}:${account.id}:${blingProductId}:${parentCode}:${derivativeCode}:<imageHashOrCanonicalKey>`
+          : null,
+      mapping: mappingKey,
+      reusesPilotKeys: false,
+    };
+    const blockers = Array.from(
+      new Set([
+        ...(input.confirmationPhrase === expectedConfirmationPhrase
+          ? []
+          : ['CAME_CANDIDATE_MAPPING_CONFIRMATION_PHRASE_REQUIRED']),
+        ...(input.confirmCodes === true ? [] : ['CAME_CANDIDATE_CODES_REQUIRE_CONFIRMATION']),
+        ...parentValidation.blockers.map((code) => `PARENT_${code}`),
+        ...derivativeValidation.blockers.map((code) => `DERIVATIVE_${code}`),
+        ...(parentCode && derivativeCode && parentCode === derivativeCode
+          ? ['CAME_CANDIDATE_PARENT_AND_DERIVATIVE_CODES_MUST_DIFFER']
+          : []),
+        ...(blingProductId !== CAME_PILOT_BLING_PRODUCT_ID &&
+        (parentCode === CAME_PILOT_PARENT_PRODUCT_CODE ||
+          derivativeCode === CAME_PILOT_DERIVATIVE_PRODUCT_CODE)
+          ? ['CAME_CANDIDATE_CANNOT_REUSE_PILOT_CODES']
+          : []),
+        ...(!input.confirmedBrandId ? ['CAME_CANDIDATE_BRAND_ID_REQUIRED'] : []),
+        ...(!input.confirmedCategoryId ? ['CAME_CANDIDATE_CATEGORY_ID_REQUIRED'] : []),
+        ...(!input.confirmedStoreId ? ['CAME_CANDIDATE_STORE_ID_REQUIRED'] : []),
+        ...(!input.confirmedType ? ['CAME_CANDIDATE_TYPE_REQUIRED'] : []),
+        ...(input.confirmedOriginFiscal === undefined
+          ? ['CAME_CANDIDATE_ORIGIN_FISCAL_REQUIRED']
+          : []),
+        ...(!input.confirmedSizeDerivationId ? ['CAME_CANDIDATE_SIZE_DERIVATION_ID_REQUIRED'] : []),
+        ...(!input.confirmedColorDerivationId
+          ? ['CAME_CANDIDATE_COLOR_DERIVATION_ID_REQUIRED']
+          : []),
+        ...(!input.confirmedSizeDerivationItemId
+          ? ['CAME_CANDIDATE_SIZE_DERIVATION_ITEM_ID_REQUIRED']
+          : []),
+        ...(!input.confirmedColorDerivationItemId
+          ? ['CAME_CANDIDATE_COLOR_DERIVATION_ITEM_ID_REQUIRED']
+          : []),
+        ...(!input.confirmedSizeValue ? ['CAME_CANDIDATE_SIZE_VALUE_REQUIRED'] : []),
+        ...(!input.confirmedColorValue ? ['CAME_CANDIDATE_COLOR_VALUE_REQUIRED'] : []),
+        ...(!input.confirmedPriceTableId ? ['CAME_CANDIDATE_PRICE_TABLE_ID_REQUIRED'] : []),
+        ...(!input.confirmedPrice ? ['CAME_CANDIDATE_PRICE_REQUIRED'] : []),
+        ...(!input.confirmedStockDepositId ? ['CAME_CANDIDATE_STOCK_DEPOSIT_ID_REQUIRED'] : []),
+        ...(!input.confirmedStockQuantity ? ['CAME_CANDIDATE_STOCK_QUANTITY_REQUIRED'] : []),
+        ...(!input.confirmedStockType ? ['CAME_CANDIDATE_STOCK_TYPE_REQUIRED'] : []),
+        ...(input.confirmedStockOperationType === undefined
+          ? ['CAME_CANDIDATE_STOCK_OPERATION_TYPE_REQUIRED']
+          : []),
+        ...(input.confirmedStockOriginMovement === undefined
+          ? ['CAME_CANDIDATE_STOCK_ORIGIN_MOVEMENT_REQUIRED']
+          : []),
+        ...(!input.confirmedImageTarget ? ['CAME_CANDIDATE_IMAGE_TARGET_REQUIRED'] : []),
+        ...(this.hasWildcardCameAllowlist()
+          ? ['CAME_CANDIDATE_WILDCARD_ALLOWLIST_NOT_ALLOWED']
+          : []),
+      ]),
+    );
+    const camePlanPreview = {
+      mappingStatus: blockers.length === 0 ? 'VALIDATED_LOCAL' : 'BLOCKED',
+      proposedParentProductCode: parentCode || null,
+      proposedDerivativeProductCode: derivativeCode || null,
+      sourceSku: candidate.sku,
+      normalizedSlug: normalizeMagazordCode(candidate.sku ?? candidate.nome ?? ''),
+      proposedName: confirmedMapping.name,
+      brandId: confirmedMapping.brandId,
+      categoryId: confirmedMapping.categoryId,
+      storeId: confirmedMapping.storeId,
+      type: confirmedMapping.type,
+      originFiscal: confirmedMapping.originFiscal,
+      derivationIds: [confirmedMapping.sizeDerivationId, confirmedMapping.colorDerivationId].filter(
+        (value): value is number => typeof value === 'number',
+      ),
+      derivationItemIds: [
+        confirmedMapping.sizeDerivationItemId,
+        confirmedMapping.colorDerivationItemId,
+      ].filter((value): value is number => typeof value === 'number'),
+      sizeValue: confirmedMapping.sizeValue,
+      colorValue: confirmedMapping.colorValue,
+      priceCandidate: confirmedMapping.priceValue,
+      stockCandidate: confirmedMapping.stockQuantity,
+      imageTarget: confirmedMapping.imageTarget,
+    };
+
+    return {
+      validationType: forLocalSave
+        ? 'CAME_CANDIDATE_MAPPING_CONFIRM_LOCAL_PREFLIGHT'
+        : 'CAME_CANDIDATE_MAPPING_VALIDATE',
+      blingProductId,
+      sourceBlingAccountId: account.id,
+      blingProduct: {
+        id: rawProduct.id,
+        sku: candidate.sku,
+        nome: candidate.nome,
+        price: candidate.price,
+        stock: candidate.stock,
+        rawKeys: rawKeys(rawProduct),
+      },
+      confirmedMapping,
+      camePlanPreview,
+      idempotencyPreview,
+      mappingKey,
+      requestPreviews: {
+        parentProduct: { method: 'POST', providerPath: CAME_PARENT_PRODUCT_CREATE_PROVIDER_PATH },
+        productDerivative: {
+          method: 'POST',
+          providerPath: parentCode ? `/api/v2/site/produto/${parentCode}/derivacao` : null,
+        },
+        price: { method: 'POST', providerPath: CAME_PRICE_CREATE_PROVIDER_PATH },
+        stock: { method: 'POST', providerPath: CAME_STOCK_MOVEMENT_CREATE_PROVIDER_PATH },
+        imageUpload: { method: 'POST', providerPath: CAME_IMAGE_MEDIA_UPLOAD_PROVIDER_PATH },
+        imageRelation: {
+          method: 'POST',
+          providerPath:
+            parentCode && derivativeCode
+              ? CAME_IMAGE_DERIVATIVE_MEDIA_PROVIDER_PATH.replace(
+                  '{codigoProduto}',
+                  parentCode,
+                ).replace('{codigo}', derivativeCode)
+              : null,
+        },
+      },
+      blockers,
+      warnings: ['CAME_CANDIDATE_MAPPING_LOCAL_ONLY_NO_PROVIDER_WRITE'],
+      writesPerformed: false,
+      providerWritesPerformed: false,
+    };
+  }
+
+  private buildCameCandidateMappingKey(
+    accountId: string,
+    blingProductId: string,
+    parentProductCode: string,
+    derivativeProductCode: string,
+  ) {
+    return `${CAME_CANDIDATE_MAPPING_SCOPE}:${accountId}:${blingProductId}:${parentProductCode}:${derivativeProductCode}`;
+  }
+
+  private async findConfirmedCameCandidateMapping(accountId: string, blingProductId: string) {
+    return this.database.idempotencyKey.findFirst({
+      where: {
+        accountId,
+        scope: CAME_CANDIDATE_MAPPING_SCOPE,
+        entityId: blingProductId,
+        status: 'COMPLETED',
+      },
+      orderBy: { updatedAt: 'desc' },
+    });
+  }
+
+  private buildCameCandidateReadinessFromConfirmedMapping(input: {
+    account: { id: string; slug: string };
+    blingProductId: string;
+    rawProduct: BlingProductRaw;
+    candidate: ReturnType<CameCatalogPrepService['toCandidate']>;
+    rawImages: unknown[];
+    imagePlan: ReturnType<CameCatalogPrepService['buildCameImagePlan']>;
+    mappingRecord: CameCandidateMappingRecord;
+  }) {
+    const metadata = isRecord(input.mappingRecord.metadata) ? input.mappingRecord.metadata : {};
+    const mapping = readRecordField(metadata, 'mapping') ?? {};
+    const storedPlan = readRecordField(metadata, 'camePlanPreview') ?? {};
+    const storedIdempotency = readRecordField(metadata, 'idempotencyPreview') ?? {};
+    const parentProductCode = readStringField(mapping, 'parentProductCode') ?? '';
+    const derivativeProductCode = readStringField(mapping, 'derivativeProductCode') ?? '';
+    const name = readStringField(mapping, 'name') ?? input.candidate.nome ?? '';
+    const brandId = readNumberField(mapping, 'brandId');
+    const categoryId = readNumberField(mapping, 'categoryId');
+    const storeId = readNumberField(mapping, 'storeId');
+    const type = readNumberField(mapping, 'type');
+    const originFiscal = readNumberField(mapping, 'originFiscal');
+    const sizeDerivationId = readNumberField(mapping, 'sizeDerivationId');
+    const colorDerivationId = readNumberField(mapping, 'colorDerivationId');
+    const sizeDerivationItemId = readNumberField(mapping, 'sizeDerivationItemId');
+    const colorDerivationItemId = readNumberField(mapping, 'colorDerivationItemId');
+    const sizeValue = readStringField(mapping, 'sizeValue') ?? '';
+    const colorValue = readStringField(mapping, 'colorValue') ?? '';
+    const priceTableId = readNumberField(mapping, 'priceTableId');
+    const priceValue = readNumberField(mapping, 'priceValue');
+    const stockDepositId = readNumberField(mapping, 'stockDepositId');
+    const stockQuantity = readNumberField(mapping, 'stockQuantity');
+    const stockType = readNumberField(mapping, 'stockType');
+    const stockOperationType = readNumberField(mapping, 'stockOperationType');
+    const stockOriginMovement = readNumberField(mapping, 'stockOriginMovement');
+    const imageTarget = readStringField(mapping, 'imageTarget') ?? 'NONE';
+    const derivativeName =
+      colorValue && sizeValue ? `${name} - ${colorValue} - ${sizeValue}` : name;
+    const imageRelationPath =
+      parentProductCode && derivativeProductCode
+        ? CAME_IMAGE_DERIVATIVE_MEDIA_PROVIDER_PATH.replace(
+            '{codigoProduto}',
+            parentProductCode,
+          ).replace('{codigo}', derivativeProductCode)
+        : null;
+    const camePlanPreview = {
+      ...storedPlan,
+      mappingStatus: 'CONFIRMED_LOCAL',
+      mappingId: input.mappingRecord.id,
+      mappingKey: input.mappingRecord.key,
+      proposedParentProductCode: parentProductCode || null,
+      proposedDerivativeProductCode: derivativeProductCode || null,
+      sourceSku: input.candidate.sku,
+      normalizedSlug: normalizeMagazordCode(input.candidate.sku ?? input.candidate.nome ?? ''),
+      proposedName: name || null,
+      brandId: brandId ?? null,
+      categoryId: categoryId ?? null,
+      storeId: storeId ?? null,
+      type: type ?? null,
+      originFiscal: originFiscal ?? null,
+      derivationIds: [sizeDerivationId, colorDerivationId].filter(
+        (value): value is number => typeof value === 'number',
+      ),
+      derivationItemIds: [sizeDerivationItemId, colorDerivationItemId].filter(
+        (value): value is number => typeof value === 'number',
+      ),
+      sizeValue,
+      colorValue,
+      priceCandidate: priceValue ?? null,
+      stockCandidate: stockQuantity ?? null,
+      imageTarget,
+      missingRequiredFields: [],
+      confidence: 'HIGH_OPERATOR_CONFIRMED_LOCAL_MAPPING',
+    };
+
+    return {
+      readinessType: 'CAME_CANDIDATE_READINESS',
+      blingProductId: input.blingProductId,
+      sourceBlingAccountId: input.account.id,
+      sourceBlingAccountSlug: input.account.slug,
+      candidateStatus: 'MAPPING_CONFIRMED_READY_FOR_PREFLIGHT',
+      mappingStatus: 'CONFIRMED_LOCAL',
+      mappingId: input.mappingRecord.id,
+      mappingKey: input.mappingRecord.key,
+      mappingStorage: {
+        scope: CAME_CANDIDATE_MAPPING_SCOPE,
+        databaseStatus: input.mappingRecord.status,
+        operationalStatus: 'CONFIRMED_LOCAL',
+        confirmedAt: readStringField(metadata, 'confirmedAt') ?? input.mappingRecord.completedAt,
+        confirmedBy: readStringField(metadata, 'confirmedBy') ?? null,
+      },
+      blingProduct: {
+        id: input.rawProduct.id,
+        nome: input.candidate.nome,
+        sku: input.candidate.sku,
+        price: input.candidate.price,
+        stock: input.candidate.stock,
+        situation: input.candidate.situation,
+        active: input.candidate.active,
+        rawKeys: rawKeys(input.rawProduct),
+        images: {
+          rawCount: input.rawImages.length,
+          selectedCount: input.imagePlan.selectedImages.length,
+          ignoredCount: input.imagePlan.ignoredImages.length,
+        },
+      },
+      camePlanPreview,
+      steps: {
+        parentProduct: {
+          status: 'MAPPING_CONFIRMED_REAL_DISABLED',
+          requestPreview: {
+            method: 'POST',
+            providerPath: CAME_PARENT_PRODUCT_CREATE_PROVIDER_PATH,
+            retryEnabled: false,
+          },
+          payloadPreview: {
+            codigo: parentProductCode,
+            nome: name,
+            marca: brandId,
+            tipo: type,
+            origemFiscal: originFiscal,
+            ativo: true,
+            categorias: categoryId ? [categoryId] : [],
+            derivacoes: [sizeDerivationId, colorDerivationId].filter(
+              (value): value is number => typeof value === 'number',
+            ),
+            produtoLoja: storeId ? [{ loja: storeId }] : [],
+          },
+          executionBlocked: true,
+          blockers: ['CAME_PARENT_PRODUCT_REAL_DISABLED'],
+          writesPerformed: false,
+          providerWritesPerformed: false,
+        },
+        productDerivative: {
+          status: 'MAPPING_CONFIRMED_REAL_DISABLED',
+          requestPreview: {
+            method: 'POST',
+            providerPath: `/api/v2/site/produto/${parentProductCode}/derivacao`,
+            retryEnabled: false,
+          },
+          payloadPreview: {
+            codigo: derivativeProductCode,
+            nome: derivativeName,
+            ativo: true,
+            derivacoes: [
+              {
+                derivacao: sizeDerivationId,
+                derivacaoItemId: sizeDerivationItemId,
+                valor: sizeValue,
+              },
+              {
+                derivacao: colorDerivationId,
+                derivacaoItemId: colorDerivationItemId,
+                valor: colorValue,
+              },
+            ],
+            lojas: storeId ? [storeId] : [],
+          },
+          executionBlocked: true,
+          blockers: ['CAME_PRODUCT_DERIVATIVE_REAL_DISABLED'],
+          writesPerformed: false,
+          providerWritesPerformed: false,
+        },
+        price: {
+          status: 'MAPPING_CONFIRMED_REAL_DISABLED',
+          requestPreview: {
+            method: 'POST',
+            providerPath: CAME_PRICE_CREATE_PROVIDER_PATH,
+            retryEnabled: false,
+          },
+          payloadPreview: [
+            {
+              produto: derivativeProductCode,
+              tabelaPreco: priceTableId,
+              precoVenda: priceValue,
+            },
+          ],
+          executionBlocked: true,
+          blockers: ['CAME_PRICE_REAL_DISABLED'],
+          writesPerformed: false,
+          providerWritesPerformed: false,
+        },
+        stock: {
+          status: 'MAPPING_CONFIRMED_REAL_DISABLED',
+          requestPreview: {
+            method: 'POST',
+            providerPath: CAME_STOCK_MOVEMENT_CREATE_PROVIDER_PATH,
+            retryEnabled: false,
+          },
+          payloadPreview: {
+            produto: derivativeProductCode,
+            deposito: stockDepositId,
+            quantidade: stockQuantity,
+            tipo: stockType,
+            tipoOperacao: stockOperationType,
+            origemMovimento: stockOriginMovement,
+            observacao: stockDepositId
+              ? `Piloto controlado CAME KIDS deposito ${String(stockDepositId)}`
+              : null,
+          },
+          executionBlocked: true,
+          blockers: ['CAME_STOCK_MOVEMENT_REAL_DISABLED'],
+          writesPerformed: false,
+          providerWritesPerformed: false,
+        },
+        image: {
+          status:
+            imageTarget === 'NONE'
+              ? 'MAPPING_CONFIRMED_IMAGE_SKIPPED'
+              : 'MAPPING_CONFIRMED_REAL_DISABLED',
+          requestPreview: {
+            upload: {
+              method: 'POST',
+              providerPath: CAME_IMAGE_MEDIA_UPLOAD_PROVIDER_PATH,
+              retryEnabled: false,
+            },
+            relation: {
+              method: 'POST',
+              providerPath: imageRelationPath,
+              retryEnabled: false,
+            },
+          },
+          payloadPreview:
+            imageTarget === 'NONE'
+              ? null
+              : {
+                  upload: { midiaFile: '[BINARY_OR_BASE64_OMITTED_IN_MAPPING_READINESS]' },
+                  relation: { midiaId: ['[MEDIA_ID_RETURNED_BY_FUTURE_UPLOAD]'] },
+                },
+          executionBlocked: true,
+          blockers: imageTarget === 'NONE' ? [] : ['CAME_IMAGE_REAL_DISABLED'],
+          writesPerformed: false,
+          providerWritesPerformed: false,
+        },
+      },
+      idempotencyPreview: {
+        ...storedIdempotency,
+        reusesPilotKeys: false,
+      },
+      generalizationAudit: buildCamePilotHardcodedFieldReport(),
+      flags: this.getCameCatalogRealFlagsSnapshot(),
+      blockers: [],
+      warnings: ['CAME_CANDIDATE_MAPPING_CONFIRMED_LOCAL_READ_ONLY'],
+      nextRecommendedAction:
+        'Mapping local confirmado. Rodar preflights especificos do novo produto e revisar allowlists antes de qualquer janela real.',
+      writesPerformed: false,
+      providerWritesPerformed: false,
+    };
+  }
+
+  private hasWildcardCameAllowlist() {
+    return [
+      ...this.config.cameParentProductAllowedCodes,
+      ...this.config.cameProductDerivativeAllowedCodes,
+      ...this.config.camePriceAllowedDerivativeCodes,
+      ...this.config.cameStockMovementAllowedDerivativeCodes,
+      ...this.config.cameStockMovementAllowedDepositIds,
+      ...this.config.cameStockMovementAllowedOriginMovements,
+      ...this.config.cameImageAllowedDerivativeCodes,
+      ...this.config.cameImageAllowedParentCodes,
+    ].some((value) => value.trim() === '*');
   }
 
   private async safePostDerivativePlan(blingProductId: string) {
@@ -8397,6 +9329,47 @@ function buildCamePilotCompletionEvidence(
         : idempotencyCompleted && syncLogSucceeded
           ? 'LOCAL_AUDIT_COMPLETED_PROVIDER_READ_DIAGNOSTIC'
           : 'INCOMPLETE_OR_REQUIRES_REVIEW',
+  };
+}
+
+function buildCamePilotHardcodedFieldReport() {
+  return {
+    reportType: 'CAME_PILOT_HARDCODE_AUDIT',
+    alreadyParameterized: [
+      'blingProductId path parameter for candidate-readiness',
+      'Bling product read by requested id',
+      'candidate SKU/name/price/stock/image extraction',
+      'candidate idempotency previews include requested blingProductId',
+    ],
+    stillPilotSpecific: [
+      { field: 'completedPilotBlingProductId', value: CAME_PILOT_BLING_PRODUCT_ID },
+      { field: 'pilotParentProductCode', value: CAME_PILOT_PARENT_PRODUCT_CODE },
+      { field: 'pilotDerivativeProductCode', value: CAME_PILOT_DERIVATIVE_PRODUCT_CODE },
+      { field: 'pilotLegacyDerivativeCode', value: CAME_PILOT_DERIVATIVE_CODE },
+      { field: 'pilotBrandId', value: CAME_PILOT_BRAND_ID },
+      { field: 'pilotCategoryId', value: CAME_PILOT_CATEGORY_ID },
+      { field: 'pilotStoreId', value: '1' },
+      { field: 'pilotSizeDerivationId', value: '2' },
+      { field: 'pilotColorDerivationId', value: '1' },
+      { field: 'pilotSizeDerivationItemId', value: '21' },
+      { field: 'pilotColorDerivationItemId', value: '158' },
+      { field: 'pilotDepositId', value: CAME_TARGET_DEPOSIT_ID },
+      { field: 'pilotPriceTableId', value: '1' },
+    ],
+    blockersForSecondProduct: [
+      'CAME_CANDIDATE_MAPPING_NOT_GENERALIZED',
+      'CAME_CANDIDATE_CATEGORY_MAPPING_REQUIRES_OPERATOR_CONFIRMATION',
+      'CAME_CANDIDATE_BRAND_MAPPING_REQUIRES_OPERATOR_CONFIRMATION',
+      'CAME_CANDIDATE_DERIVATION_IDS_REQUIRE_OPERATOR_CONFIRMATION',
+      'CAME_CANDIDATE_PRICE_TABLE_REQUIRES_OPERATOR_CONFIRMATION',
+      'CAME_CANDIDATE_STOCK_DEPOSIT_AND_ORIGIN_REQUIRE_OPERATOR_CONFIRMATION',
+    ],
+    suggestedSafeParameterization: [
+      'Persistir um plano CAME por blingProductId antes de qualquer janela real.',
+      'Separar allowlists por novo codigo pai/derivacao e nunca usar wildcard.',
+      'Exigir confirmacoes explicitas para marca, categoria, loja, derivacoes, tabelaPreco, deposito e origemMovimento.',
+      'Gerar idempotencias novas por blingProductId e codigos confirmados.',
+    ],
   };
 }
 
